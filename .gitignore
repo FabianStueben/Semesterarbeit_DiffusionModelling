@@ -1,0 +1,12 @@
+# Ignore these folders and everything inside them
+/Infos/
+/TotalSegmentator/
+/HerzPericardium test/
+
+# Ignore temporary Office files
+~$*
+~WRL*.tmp
+
+# Ignore Python cache files
+__pycache__/
+*.pyc
