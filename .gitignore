@@ -1,12 +1,21 @@
-# Ignore these folders and everything inside them
-/Infos/
-/TotalSegmentator/
-/HerzPericardium test/
+# Local CT data and case files, including all contents
+/case_files/
+/data/
+/Healthy_Images/
 
-# Ignore temporary Office files
-~$*
-~WRL*.tmp
+# Python virtual environments
+.venv/
+venv/
 
-# Ignore Python cache files
+# Python cache
 __pycache__/
 *.pyc
+*.pyo
+
+# Local editor settings
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*~
