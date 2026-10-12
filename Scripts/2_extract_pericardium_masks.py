@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Replace combined trunk_cavities files with pericardium-only binary masks.
 
-Put this script beside Healthy_Images, then run:
-    python3 extract_pericardium_masks.py
+Put this script in the project's Scripts folder (or beside Healthy_Images),
+then run:
+    python3 2_extract_pericardium_masks.py
 
 Optional preview, with no changes:
-    python3 extract_pericardium_masks.py --dry-run
+    python3 2_extract_pericardium_masks.py --dry-run
+
+From Scripts, the default input is ../Healthy_Images. All remaining combined
+masks are processed, including the newly copied 2018/2019 cases. Previously
+extracted *_pericardium files are skipped. Original filename prefixes and
+extensions are retained; no subfolders are created.
 
 Dependencies: numpy and SimpleITK (same as the supplied preparation script).
 Official labels checked 2026-10-06:
@@ -35,7 +41,11 @@ import SimpleITK as sitk
 PERICARDIUM_LABEL = 3
 ALLOWED_LABELS = (0, 1, 2, 3, 4)
 NAME_PATTERN = re.compile(r'^(?P<prefix>.+)_trunk_cavities(?P<extension>\.nii(?:\.gz)?)$', re.I)
-DEFAULT_FOLDER = Path(__file__).resolve().parent / 'Healthy_Images'
+SCRIPT_DIRECTORY = Path(__file__).resolve().parent
+PROJECT_DIRECTORY = (SCRIPT_DIRECTORY.parent
+                     if SCRIPT_DIRECTORY.name.lower() == 'scripts'
+                     else SCRIPT_DIRECTORY)
+DEFAULT_FOLDER = PROJECT_DIRECTORY / 'Healthy_Images'
 REPORT_FIELDS = ('source', 'pericardium_file', 'status', 'pericardium_voxels', 'note')
 
 
@@ -152,7 +162,7 @@ def save_report(path: Path, records: list[dict]) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--folder', type=Path, default=DEFAULT_FOLDER,
-                        help='Flat image folder; default: Healthy_Images beside this script.')
+                        help='Flat image folder; default: project/Healthy_Images (parent of Scripts, or beside the script).')
     parser.add_argument('--dry-run', action='store_true', help='Inspect and preview; create/delete nothing.')
     args = parser.parse_args(argv)
     folder = args.folder.expanduser().resolve()

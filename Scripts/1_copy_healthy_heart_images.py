@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Copy green-listed heart CTs and their matching trunk_cavities segmentations.
+"""Copy green-listed 2018/2019 heart CTs and matching trunk_cavities segmentations.
 
-Place this script next to your data directory, then run:
-    python3 copy_healthy_heart_images.py
+Place this script next to your data directory or in the project's Scripts
+folder, then run:
+    python3 1_copy_healthy_heart_images.py
 
 All CT and segmentation files go directly into Healthy_Images, with their
 original filenames. No year, case, or source subfolders are created.
 
-The default selection is the 69 green IRM numbers from the merged workbook
-on 6 October 2026. This is a review selection, not a new medical assessment.
+The default selection is the 38 green 2018/2019 IRM numbers from
+Herz_CT_2018_2024_Zusammengefuehrt.xlsx, updated on 12 October 2026.
+These are CT-review candidates, not a new medical assessment. Other years
+are never copied, including when --excel contains green cases from 2020-2024.
 No packages are required unless you use --excel for a newer merged workbook.
 """
 from __future__ import annotations
@@ -26,25 +29,23 @@ import tempfile
 
 # Current green selection, deduplicated by case (duplicate reports are not cases).
 GREEN_IRM_NUMBERS = (
-    '14-0170', '14-0649', '14-0684', '14-1006', '14-1298', '14-1308',
-    '14-1443', '14-1571', '14-1811', '14-1932', '14-1998', '14-2304',
-    '14-2697', '14-2699', '14-2744',
-    '15-0002', '15-0144', '15-0187', '15-0390', '15-0392', '15-0490',
-    '15-0811', '15-0975', '15-1148', '15-1179', '15-1258', '15-1284',
-    '15-1495', '15-1626', '15-1840', '15-2276', '15-2503',
-    '16-0241', '16-0528', '16-0708', '16-1279', '16-1719', '16-1761',
-    '16-1867', '16-2004', '16-2005', '16-2022', '16-2142', '16-2211',
-    '16-2330', '16-2439', '16-2569', '16-2681', '16-2837',
-    '17-0145', '17-0359', '17-0380', '17-0561', '17-0578', '17-0635',
-    '17-0652', '17-0672', '17-0914', '17-1081', '17-1136', '17-1167',
-    '17-1270', '17-1356', '17-1595', '17-1664', '17-1975', '17-2103',
-    '17-2449', '17-2493',
+    '18-0069', '18-0135', '18-0172', '18-0174', '18-0419', '18-0597',
+    '18-0998', '18-1050', '18-1219', '18-1560', '18-1800', '18-1958',
+    '18-2324', '18-2349', '18-2441', '18-2442', '18-2443', '18-2526',
+    '18-2527', '18-2633',
+    '19-0360', '19-0424', '19-0455', '19-0492', '19-0824', '19-0895',
+    '19-0946', '19-1077', '19-1199', '19-1497', '19-1533', '19-1674',
+    '19-1932', '19-2061', '19-2304', '19-2379', '19-2421', '19-2500',
 )
+YEARS_TO_COPY = (2018, 2019)
 SEGMENTATION_SUFFIX = '_trunk_cavities'
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
+PROJECT_DIRECTORY = (SCRIPT_DIRECTORY.parent
+                     if SCRIPT_DIRECTORY.name.lower() == 'scripts'
+                     else SCRIPT_DIRECTORY)
 IRM_PATTERN = re.compile(
     r'(?:^|[^a-z0-9])(?:IRM[_\s-]*)?'
-    r'(?P<year>201[4-7]|1[4-7])[-_](?P<number>\d+)(?!\d)', re.I
+    r'(?P<year>20\d{2}|\d{2})[-_](?P<number>\d+)(?!\d)', re.I
 )
 REPORT_FIELDS = ('IRM-Nr.', 'status', 'CT_source', 'segmentation_source',
                  'CT_destination', 'segmentation_destination', 'note')
@@ -90,11 +91,12 @@ def green_cases_from_excel(path: Path) -> list[str]:
                         cid = case_id(str(cell.value or ''))
                         if cid is None:
                             raise ValueError(f'Invalid green IRM number: {cell.value!r}')
-                        selected.add(cid)
+                        if 2000 + int(cid[:2]) in YEARS_TO_COPY:
+                            selected.add(cid)
                 if not selected:
-                    raise ValueError('No green rows found in the merged workbook.')
+                    raise ValueError('No green 2018/2019 rows found in the merged workbook.')
                 return sorted(selected)
-        raise ValueError('Use Herz_CT_2014_2017_Zusammengefuehrt.xlsx with its current green markings.')
+        raise ValueError('Use Herz_CT_2018_2024_Zusammengefuehrt.xlsx with its current green markings.')
     finally:
         workbook.close()
 
@@ -155,12 +157,12 @@ def write_report(path: Path, records: list[dict[str, str]]) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--data-dir', type=Path, default=SCRIPT_DIRECTORY / 'data',
-                        help='Folder containing 2014, 2015, 2016 and 2017; default: data beside this script.')
-    parser.add_argument('--output-dir', type=Path, default=SCRIPT_DIRECTORY / 'Healthy_Images',
-                        help='One flat destination folder; default: Healthy_Images beside this script.')
+    parser.add_argument('--data-dir', type=Path, default=PROJECT_DIRECTORY / 'data',
+                        help='Folder containing 2018 and 2019; default: project/data (parent of Scripts, or beside the script).')
+    parser.add_argument('--output-dir', type=Path, default=PROJECT_DIRECTORY / 'Healthy_Images',
+                        help='One flat destination folder; default: project/Healthy_Images (parent of Scripts, or beside the script).')
     parser.add_argument('--dry-run', action='store_true', help='Preview matches; create no files or folders.')
-    parser.add_argument('--excel', type=Path, help='Optional newer merged workbook; otherwise use the embedded 69 green IRM numbers.')
+    parser.add_argument('--excel', type=Path, help='Optional newer merged workbook; only green 2018/2019 rows are used. Default: embedded 38 green cases.')
     parser.add_argument('--ct-pattern', default='*OVERVIEW*',
                         help='CT filename filter (case insensitive); default: *OVERVIEW*, as in your screenshot.')
     args = parser.parse_args(argv)
@@ -180,7 +182,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print('DRY RUN: no files or directories will be created.', flush=True)
     try:
-        for year in range(2014, 2018):
+        for year in YEARS_TO_COPY:
             year_folder = data_root / str(year)
             if not year_folder.is_dir():
                 print(f'WARNING: missing year folder {year_folder}', flush=True)
@@ -204,7 +206,8 @@ def main(argv: list[str] | None = None) -> int:
         segmentations = [p for p in paths if nifti_stem(p).lower().endswith(SEGMENTATION_SUFFIX)]
         ct_scans = [p for p in paths if not nifti_stem(p).lower().endswith(SEGMENTATION_SUFFIX)
                     and fnmatch.fnmatch(p.name.lower(), args.ct_pattern.lower())
-                    and not any(tag in nifti_stem(p).lower() for tag in ('_mask', '_segmentation', '_reconstruction'))]
+                    and not any(tag in nifti_stem(p).lower() for tag in
+                                ('_mask', '_segmentation', '_reconstruction', '_pericardium', '_heart'))]
         prefix = f'[{index:02d}/{len(cases)}] {cid}'
         if not ct_scans:
             issues.add(cid)
