@@ -15,17 +15,23 @@ Latent clipping is disabled; LatentDiffusionInferer reverses scaling on decode.
 Synthetic previews have a neutral grid, not a patient's spatial identity, and
 are NOT patient-specific reconstructions or validated anomaly maps.
 Edit USER SETTINGS below. Defaults: channels (64,128,128), 2 residual blocks,
-3000 epochs, batch 2, LR 1e-4, mixed precision, 24-hour budget.
+3000 epochs maximum, batch 2, LR 1e-4, mixed precision, 72-hour budget.
+Loads additional training latents exported by script 7b by default. Original
+training-only scale is unchanged. Validation/test are never augmented here.
+EMA weights drive validation, previews and model_state_dict in saved checkpoints;
+raw training weights/optimizer/scaler/EMA/LR scheduler are preserved for resume.
 CLI flags override the corresponding code defaults. Changed architecture needs
 a fresh run/output folder. Resume requires the original training configuration.
 Validation uses fixed noise at levels 50/250/500/750 every 10 epochs (plus first
-and final); sample previews every 100 epochs (plus first/final). No early stop
-by default. last.pt saves every 100 steps/epoch; best.pt uses validation MSE.
+and final); previews/one-step denoising diagnostics every 500 epochs (plus first/
+final). LR halves after 8 stalled validation checks; early stop after 30 checks.
+last.pt saves every 100 steps/epoch; best.pt uses EMA validation noise MSE.
 Graceful Ctrl+C/SIGTERM, partial-epoch resume, AMP/optimizer/RNG preservation.
 Dependencies: CUDA torch, monai-generative, numpy, SimpleITK, rich.
 """
 import argparse
 import csv
+import copy
 import hashlib
 import json
 import math
@@ -45,25 +51,33 @@ NORM_GROUPS = 8                      # Must divide every channel count.
 ATTENTION_LEVELS = (False, False, True)  # Attention only at the small 13^3 grid.
 HEAD_CHANNELS = (0, 0, 64)           # At attention levels: positive and divides channels.
 
-EPOCHS = 3000                        # All 52 training scans per epoch.
+EPOCHS = 3000                        # Maximum; each epoch sees originals + augmentations.
 BATCH_SIZE = 2                      # If CUDA runs out of memory, try 1 in a NEW run.
 LEARNING_RATE = 1e-4                 # 0.0001; increasing it is not necessarily better.
 VALIDATE_EVERY = 10
 SAMPLE_EVERY = 500                   # 0 disables previews; first/final also preview.
 SAMPLE_STEPS = 200                   # Generation steps; does not change training loss.
 SAVE_EVERY_STEPS = 100
-MAX_HOURS = 24                       # Per invocation; 0 disables the time limit.
-PATIENCE = 0                         # 0 disables early stopping.
+MAX_HOURS = 72                       # Per invocation; 0 disables the time limit.
+PATIENCE = 30                        # VALIDATION CHECKS, normally 300 epochs; 0 disables.
+MIN_IMPROVEMENT = 1e-4              # Absolute validation MSE change for patience reset.
+USE_AUGMENTED_LATENTS = True         # Requires script 7b's completed export.
+EMA_DECAY = 0.999                    # Averaged weights; warmup reduces early lag.
+LR_PATIENCE = 8                      # Stalled validation checks before halving LR.
+MIN_LEARNING_RATE = 1e-6
+DENOISING_DIAGNOSTICS = True         # Fixed validation example; NOT an anomaly map.
 SEED = 42
 USE_AMP = True                      # Mixed precision saves GPU memory.
 
 # Use a NEW folder for a new architecture/experiment. Existing runs are protected.
-RUN = PROJECT / 'data/diffusion_training/healthy_ldm_larger'
+RUN = PROJECT / 'data/diffusion_training/healthy_ldm_augmented_ema'
 # ================= END USER SETTINGS =================
 
 TIMESTEPS = (50, 250, 500, 750)
-FIELDS = ['epoch', 'steps', 'elapsed_hours', 'train_noise_mse', 'val_noise_mse',
-          'val_t50', 'val_t250', 'val_t500', 'val_t750']
+VAL_FIELDS = ['val_noise_mse', 'val_t50', 'val_t250', 'val_t500', 'val_t750']
+FIELDS = ['epoch', 'steps', 'elapsed_hours', 'learning_rate', 'train_noise_mse',
+          *VAL_FIELDS, 'val_x0_raw_mse_t50', 'val_x0_raw_mse_t250',
+          'val_x0_raw_mse_t500', 'val_x0_raw_mse_t750']
 
 
 class RobotProgress:
@@ -251,6 +265,40 @@ def read_export(root):
     return manifest, scaling, factor, shape, signature
 
 
+def add_augmented_records(root, manifest, factor, shape):
+    """Preserve original scaling/splits, append ONLY verified training records."""
+    path = root / 'augmented_latent_manifest.json'
+    if not path.is_file():
+        raise ValueError('Run script 7b first, or use --no-augmentation for originals only.')
+    augmented = json.loads(path.read_text())
+    expected = dict(original_manifest_sha256=hashlib.sha256((root/'latent_manifest.json').read_bytes()).hexdigest(),
+                    original_scaling_sha256=hashlib.sha256((root/'latent_scaling.json').read_bytes()).hexdigest(),
+                    checkpoint_sha256=manifest['checkpoint_sha256'], dataset_fingerprint=manifest['dataset_fingerprint'])
+    if any(augmented.get(k) != value for k, value in expected.items()):
+        raise ValueError('Augmented latent provenance differs from original export.')
+    if (augmented.get('status') != 'complete' or augmented.get('scope') != 'additional_training_latents_only'
+            or augmented.get('encoding') != 'latent_mean' or augmented.get('stored_values') != 'raw_unscaled'
+            or augmented.get('storage_dtype') != 'float32' or tuple(augmented.get('latent_shape_czyx',[])) != shape
+            or not math.isclose(float(augmented['scale_factor']), factor, rel_tol=1e-7)):
+        raise ValueError('Augmented export is incomplete or incompatible.')
+    records = augmented.get('train', [])
+    if not records or augmented.get('completed_scans') != len(records):
+        raise ValueError('Augmented latent record count mismatch.')
+    originals = {(r['patient'],r['ct']) for r in manifest['splits']['train']}
+    heldout = {r['patient'] for k in ('validation','test') for r in manifest['splits'][k]}
+    seen = {r['latent'] for group in manifest['splits'].values() for r in group}
+    for r in records:
+        if ((r.get('patient'),r.get('source_ct')) not in originals or r['patient'] in heldout
+                or r.get('split') != 'train' or not r.get('latent_sha256') or not r.get('latent')):
+            raise ValueError('Invalid augmented record or patient split leakage.')
+        if r['latent'] in seen:
+            raise ValueError('Duplicate original/augmented latent path.')
+        seen.add(r['latent'])
+    merged = copy.deepcopy(manifest)
+    merged['splits']['train'].extend(records)
+    return merged, hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def load_latents(root, manifest, factor, shape):
     cache = {'train': [], 'validation': []}
     total = sum(len(records) for records in manifest['splits'].values())
@@ -277,9 +325,25 @@ def load_latents(root, manifest, factor, shape):
     return cache
 
 
-def validation(model, scheduler, latents, seed, use_amp, expired):
+def estimate_clean_latent(noisy, noise_prediction, scheduler, level):
+    """Analytic x0 estimate for epsilon prediction; no clipping or extra scaling."""
+    alpha = scheduler.alphas_cumprod[level].to(device=noisy.device, dtype=torch.float32)
+    return (noisy.float() - (1-alpha).sqrt()*noise_prediction.float()) / alpha.sqrt()
+
+
+def update_ema(ema, model, decay, updates):
+    effective_decay = min(decay, (1+updates)/(10+updates))
+    with torch.no_grad():
+        for target, source in zip(ema.parameters(), model.parameters()):
+            target.lerp_(source.detach(), 1-effective_decay)
+        for target, source in zip(ema.buffers(), model.buffers()):
+            target.copy_(source)
+
+
+def validation(model, scheduler, latents, seed, use_amp, expired, scale):
     model.eval()
     sums = [0.] * len(TIMESTEPS)
+    clean_sums = [0.] * len(TIMESTEPS)
     with torch.inference_mode(), RobotProgress(len(latents) * len(TIMESTEPS), 'Validation') as progress:
         completed = 0
         for i, latent in enumerate(latents):
@@ -297,13 +361,68 @@ def validation(model, scheduler, latents, seed, use_amp, expired):
                 if not math.isfinite(value):
                     raise RuntimeError('Nonfinite validation noise MSE.')
                 sums[j] += value
+                clean = estimate_clean_latent(noisy, prediction, scheduler, level)
+                clean_value = F.mse_loss(clean/scale, z.float()/scale).item()
+                if not math.isfinite(clean_value):
+                    raise RuntimeError('Nonfinite validation clean-latent MSE.')
+                clean_sums[j] += clean_value
                 completed += 1
                 progress.update(completed)
     levels = [value / len(latents) for value in sums]
-    return [sum(levels) / len(levels), *levels]
+    return [sum(levels) / len(levels), *levels, *[value/len(latents) for value in clean_sums]]
 
 
-def generate_preview(model, ae, scale, shape, manifest, scheduler_config, epoch, args, expired):
+def denoising_diagnostics(model, ae, scheduler, latent, record, scale, epoch, args):
+    """Decode one-step x0 estimates of ONE unchanged validation patient's latent.
+
+    High-noise one-step estimates can be poor even for a working model. This is
+    NOT a full reverse chain or a validated patient-specific reconstruction.
+    Target is the frozen AE reconstruction, not the original CT.
+    """
+    import SimpleITK as sitk
+    folder = args.output_dir / 'denoising_diagnostics' / f'epoch_{epoch:04d}'
+    folder.mkdir(parents=True, exist_ok=True)
+    ae.to('cuda').eval()
+    model.eval()
+    metrics = []
+    def save_volume(values, name):
+        if values.shape != (208,208,208) or not np.isfinite(values).all():
+            raise RuntimeError('Invalid diagnostic volume.')
+        image = sitk.GetImageFromArray(values.astype(np.float32))
+        image.SetSpacing(tuple(record['ct_spacing_xyz']))
+        image.SetOrigin(tuple(record['ct_origin_xyz']))
+        image.SetDirection(tuple(record['ct_direction']))
+        sitk.WriteImage(image, str(folder/name), True)
+    try:
+        with torch.inference_mode():
+            z = latent[None].to('cuda')
+            with torch.amp.autocast('cuda', enabled=not args.fp32):
+                target = ae.decode(z/scale)[0,0].float().cpu().numpy()
+            save_volume(target, 'target_autoencoder_reconstruction.nii.gz')
+            for j, level in enumerate((50,250,750)):
+                generator = torch.Generator(device='cuda').manual_seed(args.seed+10000+TIMESTEPS.index(level))
+                noise = torch.randn(z.shape,device='cuda',generator=generator)
+                t = torch.full((1,),level,device='cuda',dtype=torch.long)
+                noisy = scheduler.add_noise(original_samples=z,noise=noise,timesteps=t)
+                with torch.amp.autocast('cuda',enabled=not args.fp32):
+                    prediction = model(noisy,timesteps=t)
+                clean = estimate_clean_latent(noisy,prediction,scheduler,level)
+                with torch.amp.autocast('cuda',enabled=not args.fp32):
+                    decoded = ae.decode(clean/scale)[0,0].float().cpu().numpy()
+                save_volume(decoded,f'one_step_x0_t{level}.nii.gz')
+                save_volume(np.abs(decoded-target),f'absolute_error_to_ae_t{level}.nii.gz')
+                metrics.append(dict(timestep=level,raw_latent_mse=F.mse_loss(clean/scale,z/scale).item(),
+                                    whole_volume_mae_to_ae=float(np.abs(decoded-target).mean())))
+        atomic_json(dict(epoch=epoch,patient=record['patient'],weights='EMA',measurements=metrics,
+                         note='Fixed-noise ONE-STEP clean-latent estimate. Target is AE reconstruction, '
+                              'not original CT. Not a full reverse chain, anomaly map or test evaluation.'),
+                    folder/'metrics.json')
+    finally:
+        ae.to('cpu')
+        torch.cuda.empty_cache()
+
+
+def generate_preview(model, ae, scale, shape, manifest, scheduler_config, epoch, args, expired, prefix='synthetic'):
     if expired() or args.sample_every == 0:
         return
     from generative.networks.schedulers import DDIMScheduler
@@ -332,13 +451,14 @@ def generate_preview(model, ae, scale, shape, manifest, scheduler_config, epoch,
     image.SetSpacing(tuple(manifest['spacing_mm']))
     image.SetOrigin((0., 0., 0.))
     image.SetDirection((1., 0., 0., 0., 1., 0., 0., 0., 1.))
-    path = folder / f'synthetic_epoch_{epoch:04d}.nii.gz'
+    path = folder / f'{prefix}_epoch_{epoch:04d}.nii.gz'
     sitk.WriteImage(image, str(path), True)
     atomic_json(dict(epoch=epoch, seed=args.seed+20000, sampler='DDIM', inference_steps=args.sample_steps,
+                     weights='EMA',
                      autoencoder_sha256=manifest['checkpoint_sha256'], scale_factor=scale,
                      value_range=[float(array.min()), float(array.max())],
                      purpose='Unconditional synthetic preview; no corresponding patient or error map.'),
-                folder / f'synthetic_epoch_{epoch:04d}.json')
+                folder / f'{prefix}_epoch_{epoch:04d}.json')
     ae.to('cpu')
     torch.cuda.empty_cache()
     print(f'Preview: {path}', flush=True)
@@ -362,12 +482,22 @@ def arguments(argv=None):
     parser.add_argument('--save-every-steps', type=int, default=SAVE_EVERY_STEPS)
     parser.add_argument('--max-hours', type=float, default=MAX_HOURS, help='Budget per invocation; 0 disables. Current batch or preview may finish after it.')
     parser.add_argument('--patience', type=int, default=PATIENCE, help='Validation checks without improvement; 0 disables.')
+    parser.add_argument('--min-improvement', type=float, default=MIN_IMPROVEMENT)
+    parser.add_argument('--ema-decay', type=float, default=EMA_DECAY)
+    parser.add_argument('--lr-patience', type=int, default=LR_PATIENCE)
+    parser.add_argument('--min-learning-rate', type=float, default=MIN_LEARNING_RATE)
+    parser.add_argument('--no-augmentation', dest='use_augmentation', action='store_false', default=USE_AUGMENTED_LATENTS)
+    parser.add_argument('--no-diagnostics', dest='diagnostics', action='store_false', default=DENOISING_DIAGNOSTICS)
     parser.add_argument('--seed', type=int, default=SEED)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--fp32', action='store_true', default=not USE_AMP)
     parser.add_argument('--check-latents', action='store_true')
     parser.add_argument('--demo-mascot', action='store_true')
     args = parser.parse_args(argv)
+    if (not math.isfinite(args.ema_decay) or not 0 <= args.ema_decay < 1
+            or args.lr_patience < 0 or not math.isfinite(args.min_improvement) or args.min_improvement < 0
+            or not math.isfinite(args.min_learning_rate) or not 0 < args.min_learning_rate <= args.learning_rate):
+        parser.error('Invalid EMA decay, LR patience, minimum LR or minimum improvement.')
     args.channels = tuple(args.channels)
     args.head_channels = tuple(args.head_channels)
     if len(args.channels) != 3 or len(args.head_channels) != 3 or len(ATTENTION_LEVELS) != 3:
@@ -410,9 +540,16 @@ def main(argv=None):
     import torch
     import torch.nn.functional as F
     manifest, scaling, scale, shape, signature = read_export(args.latent_dir)
+    original_train_count = len(manifest['splits']['train'])
+    augmentation_signature = None
+    if args.use_augmentation:
+        manifest, augmentation_signature = add_augmented_records(args.latent_dir,manifest,scale,shape)
     for group in ('train', 'validation', 'test'):
         print(f'{group}: {len(manifest["splits"][group])} latents')
     print(f'Latent grid [C,Z,Y,X]: {shape}; scale factor: {scale:.6f}', flush=True)
+    print(f'Training: {original_train_count} originals + '
+          f'{len(manifest["splits"]["train"])-original_train_count} augmentations; '
+          f'{len({r["patient"] for r in manifest["splits"]["train"]})} independent patients.',flush=True)
     latents = load_latents(args.latent_dir, manifest, scale, shape)
     if args.check_latents:
         print('All latent files and splits passed. No training or output files created.')
@@ -433,15 +570,25 @@ def main(argv=None):
                 batch_size=args.batch_size, learning_rate=args.learning_rate, seed=args.seed,
                 amp=not args.fp32, scale_factor=scale, validation_timesteps=TIMESTEPS,
                 validation='Fixed seeded Gaussian noise at four levels; equally weighted scan/level MSE',
-                gradient_clip_norm=1., latent_export_signature=signature)
+                gradient_clip_norm=1., latent_export_signature=signature,
+                format_version=2, augmentation_signature=augmentation_signature,
+                ema_decay=args.ema_decay, validation_weights='EMA',
+                lr_scheduler=dict(name='ReduceLROnPlateau',factor=.5,patience=args.lr_patience,
+                                  min_lr=args.min_learning_rate,threshold=args.min_improvement,threshold_mode='abs'),
+                early_stopping=dict(patience=args.patience,min_improvement=args.min_improvement),
+                validation_every=args.val_every)
     torch.manual_seed(args.seed); torch.cuda.manual_seed_all(args.seed)
     torch.backends.cudnn.benchmark = False
     shuffle_rng = random.Random(args.seed)
     model = DiffusionModelUNet(**model_config).to('cuda')
+    ema = copy.deepcopy(model).eval().requires_grad_(False)
     print(f'Model channels: {args.channels}; residual blocks: {args.res_blocks}; '
           f'parameters: {sum(p.numel() for p in model.parameters()):,}', flush=True)
     scheduler = DDPMScheduler(**scheduler_config)
     optimizer = torch.optim.Adam(model.parameters(), lr=args.learning_rate)
+    lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer,mode='min',factor=.5,
+                    patience=args.lr_patience,min_lr=args.min_learning_rate,
+                    threshold=args.min_improvement,threshold_mode='abs')
     scaler = torch.amp.GradScaler('cuda', enabled=not args.fp32)
     ae = None
     if args.sample_every:
@@ -454,21 +601,28 @@ def main(argv=None):
         ae.eval().requires_grad_(False)  # CPU until a preview is requested.
         del saved_ae
     state = dict(epoch=1, cursor=0, order=None, loss_sum=0., steps=0, completed_epochs=0,
-                 best_score=float('inf'), best_epoch=None, bad_validations=0)
+                 best_score=float('inf'), best_epoch=None, bad_validations=0,
+                 stopping_score=float('inf'), optimizer_updates=0, skipped_amp_updates=0)
     prior_seconds = 0.
     if args.resume:
         saved = torch.load(args.output_dir / 'last.pt', map_location='cpu', weights_only=False)
         if saved['core_config'] != core:
-            raise ValueError('Resume model, batch size, precision, LR, seed or latent provenance differs.')
-        model.load_state_dict(saved['model_state_dict'], strict=True)
+            raise ValueError('Resume configuration/version differs. This augmented EMA version needs a fresh run; '
+                             'resume only its own checkpoints with unchanged training settings.')
+        model.load_state_dict(saved['raw_model_state_dict'], strict=True)
+        ema.load_state_dict(saved['model_state_dict'], strict=True)
         optimizer.load_state_dict(saved['optimizer_state_dict']); scaler.load_state_dict(saved['amp_scaler_state_dict'])
+        lr_scheduler.load_state_dict(saved['lr_scheduler_state_dict'])
         state = saved['training_state']; shuffle_rng.setstate(saved['shuffle_rng_state'])
         torch.set_rng_state(saved['torch_rng_state']); torch.cuda.set_rng_state_all(saved['cuda_rng_state'])
         prior_seconds = saved['elapsed_seconds']
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    atomic_json(dict(**core, epochs=args.epochs, validation_every=args.val_every, sample_every=args.sample_every,
+    atomic_json(dict(**core, epochs=args.epochs, sample_every=args.sample_every,
                      sample_steps=args.sample_steps, max_hours=args.max_hours, patience=args.patience,
                      latent_dir=str(args.latent_dir), frozen_autoencoder=manifest['checkpoint'],
+                     original_training_scans=original_train_count,
+                     augmented_training_scans=len(manifest['splits']['train'])-original_train_count,
+                     denoising_diagnostics=args.diagnostics,
                      checkpoint_sha256=manifest['checkpoint_sha256'], pilot='unconditional latent diffusion'),
                 args.output_dir / 'run_config.json')
     atomic_json(manifest['splits'], args.output_dir / 'splits.json')
@@ -488,7 +642,9 @@ def main(argv=None):
         return stop_requested or bool(args.max_hours and time.perf_counter()-started >= args.max_hours*3600)
 
     def save(path):
-        atomic_save(dict(model_state_dict=model.state_dict(), optimizer_state_dict=optimizer.state_dict(),
+        atomic_save(dict(model_state_dict=ema.state_dict(), raw_model_state_dict=model.state_dict(),
+                         weights_for_inference='EMA', lr_scheduler_state_dict=lr_scheduler.state_dict(),
+                         optimizer_state_dict=optimizer.state_dict(),
                          amp_scaler_state_dict=scaler.state_dict(), training_state=state, core_config=core,
                          autoencoder_checkpoint=manifest['checkpoint'], autoencoder_sha256=manifest['checkpoint_sha256'],
                          scale_factor=scale, latent_shape=shape, model_config=model_config, scheduler_config=scheduler_config,
@@ -526,7 +682,13 @@ def main(argv=None):
                         raise RuntimeError('Nonfinite diffusion training loss.')
                     scaler.scale(loss).backward(); scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+                    previous_scale = scaler.get_scale()
                     scaler.step(optimizer); scaler.update()
+                    if scaler.get_scale() >= previous_scale:
+                        state['optimizer_updates'] += 1
+                        update_ema(ema,model,args.ema_decay,state['optimizer_updates'])
+                    else:
+                        state['skipped_amp_updates'] += 1
                     value = loss.item()
                     state['loss_sum'] += value * len(indices)
                     state['cursor'] += len(indices); state['steps'] += 1
@@ -541,24 +703,32 @@ def main(argv=None):
             state.update(epoch=epoch+1, completed_epochs=epoch, cursor=0, order=None, loss_sum=0.)
             val = None
             if epoch == 1 or epoch % args.val_every == 0 or epoch == args.epochs:
-                val = validation(model, scheduler, latents['validation'], args.seed, not args.fp32, expired)
+                val = validation(ema, scheduler, latents['validation'], args.seed, not args.fp32, expired, scale)
                 if val is not None:
-                    if val[0] < state['best_score']:
-                        state.update(best_score=val[0], best_epoch=epoch, bad_validations=0)
-                        save(args.output_dir / 'best.pt')
+                    lr_scheduler.step(val[0])
+                    if val[0] < state['stopping_score']-args.min_improvement:
+                        state.update(stopping_score=val[0],bad_validations=0)
                     else:
                         state['bad_validations'] += 1
+                    if val[0] < state['best_score']:
+                        state.update(best_score=val[0], best_epoch=epoch)
+                        save(args.output_dir / 'best.pt')
             row = dict(epoch=epoch, steps=state['steps'], elapsed_hours=(prior_seconds+time.perf_counter()-started)/3600,
-                       train_noise_mse=train_mean)
+                       learning_rate=optimizer.param_groups[0]['lr'], train_noise_mse=train_mean)
             if val is not None:
-                row.update(zip(FIELDS[-5:], val))
+                row.update(zip([*VAL_FIELDS,*[f'val_x0_raw_mse_t{t}' for t in TIMESTEPS]], val))
             with metrics_file.open('a', newline='') as handle:
                 csv.DictWriter(handle, fieldnames=FIELDS).writerow(row)
             save(args.output_dir / 'last.pt')
             print(f'Epoch {epoch}: noise MSE={train_mean:.6f}' +
-                  (f'; validation={val[0]:.6f}' if val is not None else '') + f'; best epoch={state["best_epoch"]}', flush=True)
+                  (f'; EMA validation={val[0]:.6f}' if val is not None else '') +
+                  f'; LR={optimizer.param_groups[0]["lr"]:.2g}; '
+                  f'best epoch={state["best_epoch"]}', flush=True)
             if ae is not None and (epoch == 1 or epoch % args.sample_every == 0 or epoch == args.epochs):
-                generate_preview(model, ae, scale, shape, manifest, scheduler_config, epoch, args, expired)
+                generate_preview(ema, ae, scale, shape, manifest, scheduler_config, epoch, args, expired)
+                if args.diagnostics and not expired():
+                    denoising_diagnostics(ema,ae,scheduler,latents['validation'][0],
+                                          manifest['splits']['validation'][0],scale,epoch,args)
             if args.patience and state['bad_validations'] >= args.patience:
                 reason = 'early stopping'; break
     except torch.cuda.OutOfMemoryError as exc:
@@ -567,10 +737,20 @@ def main(argv=None):
                            'If OOM happens only during previews, use --sample-every 0 and sample separately later.') from exc
     optimizer.zero_grad(set_to_none=True)
     save(args.output_dir / 'last.pt')
+    # Save one explicitly named best-model preview after normal/early completion.
+    # last.pt above retains the actual final EMA/raw states for exact resume.
+    if ae is not None and state['best_epoch'] is not None and not expired():
+        best = torch.load(args.output_dir/'best.pt',map_location='cpu',weights_only=False)
+        ema.load_state_dict(best['model_state_dict'],strict=True)
+        del best
+        generate_preview(ema,ae,scale,shape,manifest,scheduler_config,state['best_epoch'],args,expired,prefix='best')
     summary = dict(reason=reason, completed_epochs=state['completed_epochs'], steps=state['steps'],
                    best_epoch=state['best_epoch'], best_validation_noise_mse=state['best_score'] if math.isfinite(state['best_score']) else None,
                    runtime_hours=(time.perf_counter()-started)/3600, total_hours=(prior_seconds+time.perf_counter()-started)/3600,
                    peak_allocated_vram_gib=torch.cuda.max_memory_allocated()/1024**3,
+                   inference_weights='EMA', original_training_scans=original_train_count,
+                   augmented_training_scans=n_train-original_train_count,
+                   optimizer_updates=state['optimizer_updates'],skipped_amp_updates=state['skipped_amp_updates'],
                    test_set_evaluated=False, patient_specific_reconstruction_implemented=False)
     atomic_json(summary, args.output_dir / 'summary.json')
     print(f'Finished: {reason}; {state["completed_epochs"]} epochs / {state["steps"]} steps; '

@@ -4,10 +4,17 @@
 /Healthy_Images/
 /Healthy_Prepared/
 /Healthy_Latents/
+/Healthy_Augmented_Train/
+/Interface/
+/Interface_Results/
+/Semi_Healthy_Images/
+/Semi_Healthy_Prepared/
 
 # Python virtual environments
 .venv/
 venv/
+.venv-interface/
+.venv-totalseg/
 
 # Python cache
 __pycache__/

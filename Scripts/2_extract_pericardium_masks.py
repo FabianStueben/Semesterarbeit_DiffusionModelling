@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Replace combined trunk_cavities files with pericardium-only binary masks.
 
-Put this script in the project's Scripts folder (or beside Healthy_Images),
+Put this script in the project's Scripts folder (or beside Semi_Healthy_Images),
 then run:
     python3 2_extract_pericardium_masks.py
 
 Optional preview, with no changes:
     python3 2_extract_pericardium_masks.py --dry-run
 
-From Scripts, the default input is ../Healthy_Images. All remaining combined
-masks are processed, including the newly copied 2018/2019 cases. Previously
+From Scripts, the default input is ../Semi_Healthy_Images. All remaining combined
+masks are processed, including the copied 2014-2019 reserve cases. Previously
 extracted *_pericardium files are skipped. Original filename prefixes and
 extensions are retained; no subfolders are created.
 
@@ -45,7 +45,7 @@ SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 PROJECT_DIRECTORY = (SCRIPT_DIRECTORY.parent
                      if SCRIPT_DIRECTORY.name.lower() == 'scripts'
                      else SCRIPT_DIRECTORY)
-DEFAULT_FOLDER = PROJECT_DIRECTORY / 'Healthy_Images'
+DEFAULT_FOLDER = PROJECT_DIRECTORY / 'Semi_Healthy_Images'
 REPORT_FIELDS = ('source', 'pericardium_file', 'status', 'pericardium_voxels', 'note')
 
 
@@ -90,7 +90,7 @@ def extract_one(source: Path, dry_run: bool = False) -> dict:
         raise ValueError(f'Unsupported input filename: {source.name}')
     target = source.with_name(match['prefix'] + '_pericardium' + match['extension'])
     if source.is_symlink() or target.is_symlink():
-        raise ValueError('Symlinks are not processed; use ordinary files in Healthy_Images.')
+        raise ValueError('Symlinks are not processed; use ordinary files in Semi_Healthy_Images.')
     original_digest = None if dry_run else digest(source)
     combined = sitk.ReadImage(str(source))
     if combined.GetDimension() != 3 or combined.GetNumberOfComponentsPerPixel() != 1:
@@ -162,12 +162,12 @@ def save_report(path: Path, records: list[dict]) -> None:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--folder', type=Path, default=DEFAULT_FOLDER,
-                        help='Flat image folder; default: project/Healthy_Images (parent of Scripts, or beside the script).')
+                        help='Flat image folder; default: project/Semi_Healthy_Images (parent of Scripts, or beside the script).')
     parser.add_argument('--dry-run', action='store_true', help='Inspect and preview; create/delete nothing.')
     args = parser.parse_args(argv)
     folder = args.folder.expanduser().resolve()
     if not folder.is_dir():
-        parser.error(f'Folder not found: {folder}\nUse --folder /path/to/Healthy_Images')
+        parser.error(f'Folder not found: {folder}\nUse --folder /path/to/Semi_Healthy_Images')
     files = sorted(p for p in folder.iterdir() if p.is_file() and NAME_PATTERN.fullmatch(p.name))
     print(f'Folder: {folder}\nCombined trunk_cavities files: {len(files)}', flush=True)
     if not files:

@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Copy green-listed 2018/2019 heart CTs and matching trunk_cavities segmentations.
+"""Copy light-orange reserve CT cases from 2014-2019 into Semi_Healthy_Images.
 
-Place this script next to your data directory or in the project's Scripts
-folder, then run:
+Place this script in Scripts/ or beside data/, then run:
+    python3 1_copy_healthy_heart_images.py --dry-run
     python3 1_copy_healthy_heart_images.py
 
-All CT and segmentation files go directly into Healthy_Images, with their
-original filenames. No year, case, or source subfolders are created.
-
-The default selection is the 38 green 2018/2019 IRM numbers from
-Herz_CT_2018_2024_Zusammengefuehrt.xlsx, updated on 12 October 2026.
-These are CT-review candidates, not a new medical assessment. Other years
-are never copied, including when --excel contains green cases from 2020-2024.
-No packages are required unless you use --excel for a newer merged workbook.
+The embedded selection comes from the current light-orange rows in both
+merged workbooks (2014-2017 and 2018-2024). Only 2014-2019 are copied.
+Semi-healthy means reserve/review candidate, not confirmed healthy.
+CTs and matching trunk_cavities segmentations are copied into one flat
+folder with original filenames. Existing different files are never overwritten.
+Sources are not modified. No packages are needed for the embedded selection.
+Optionally use --excel OLD.xlsx NEW.xlsx to read newer orange selections
+(requires openpyxl). Only light-orange FCE4D6 rows are selected.
 """
 from __future__ import annotations
 
@@ -27,17 +27,49 @@ import shutil
 import sys
 import tempfile
 
-# Current green selection, deduplicated by case (duplicate reports are not cases).
-GREEN_IRM_NUMBERS = (
-    '18-0069', '18-0135', '18-0172', '18-0174', '18-0419', '18-0597',
-    '18-0998', '18-1050', '18-1219', '18-1560', '18-1800', '18-1958',
-    '18-2324', '18-2349', '18-2441', '18-2442', '18-2443', '18-2526',
-    '18-2527', '18-2633',
-    '19-0360', '19-0424', '19-0455', '19-0492', '19-0824', '19-0895',
-    '19-0946', '19-1077', '19-1199', '19-1497', '19-1533', '19-1674',
-    '19-1932', '19-2061', '19-2304', '19-2379', '19-2421', '19-2500',
+# Light-orange reserve cases from the two merged workbooks; unique IRM IDs.
+SEMI_HEALTHY_IRM_NUMBERS = (
+    '14-0173', '14-0201', '14-0457', '14-0630', '14-0642', '14-0773',
+    '14-0805', '14-0948', '14-0992', '14-1052', '14-1084', '14-1244',
+    '14-1254', '14-1296', '14-1297', '14-1307', '14-1345', '14-1347',
+    '14-1392', '14-1419', '14-1514', '14-1614', '14-2035', '14-2049',
+    '14-2096', '14-2213', '14-2330', '14-2331', '14-2386', '14-2455',
+    '14-2505', '14-2506', '14-2658', '15-0216', '15-0346', '15-0349',
+    '15-0489', '15-0640', '15-0676', '15-0713', '15-0756', '15-0798',
+    '15-1259', '15-1371', '15-1489', '15-1529', '15-1536', '15-1571',
+    '15-1614', '15-1658', '15-1894', '15-1998', '15-2057', '15-2118',
+    '15-2161', '15-2166', '15-2237', '15-2278', '15-2368', '15-2376',
+    '15-2400', '15-2443', '15-2501', '15-2510', '15-2540', '15-2625',
+    '16-0145', '16-0291', '16-0361', '16-0373', '16-0385', '16-0387',
+    '16-0464', '16-0465', '16-0488', '16-0511', '16-0642', '16-0763',
+    '16-0823', '16-0836', '16-0858', '16-0910', '16-0922', '16-0968',
+    '16-0996', '16-1012', '16-1020', '16-1032', '16-1063', '16-1097',
+    '16-1354', '16-1388', '16-1482', '16-1522', '16-1590', '16-1637',
+    '16-1645', '16-1708', '16-1709', '16-1729', '16-1770', '16-1783',
+    '16-1998', '16-2117', '16-2212', '16-2326', '16-2417', '16-2419',
+    '16-2444', '16-2510', '16-2632', '16-2661', '16-2662', '16-2678',
+    '16-2694', '16-2717', '16-2788', '16-2814', '16-2889', '16-2906',
+    '16-2929', '16-2944', '16-2963', '17-0001', '17-0118', '17-0123',
+    '17-0280', '17-0281', '17-0366', '17-0415', '17-0421', '17-0428',
+    '17-0433', '17-0559', '17-0560', '17-0579', '17-0714', '17-0777',
+    '17-0926', '17-0960', '17-0961', '17-1137', '17-1223', '17-1288',
+    '17-1313', '17-1320', '17-1343', '17-1427', '17-1431', '17-1535',
+    '17-1551', '17-1631', '17-1632', '17-1645', '17-1704', '17-1771',
+    '17-1794', '17-1826', '17-1865', '17-1875', '17-1903', '17-1918',
+    '17-1927', '17-2210', '17-2215', '17-2216', '17-2244', '17-2267',
+    '17-2365', '17-2371', '17-2609', '18-0031', '18-0108', '18-0232',
+    '18-0317', '18-0343', '18-0508', '18-0564', '18-0591', '18-0600',
+    '18-0666', '18-0742', '18-0765', '18-0858', '18-0879', '18-0888',
+    '18-0932', '18-0994', '18-1126', '18-1169', '18-1194', '18-1362',
+    '18-1414', '18-1434', '18-1445', '18-1504', '18-1672', '18-1721',
+    '18-1801', '18-2003', '18-2028', '18-2048', '18-2186', '18-2274',
+    '18-2316', '18-2352', '18-2391', '18-2433', '19-0053', '19-0125',
+    '19-0145', '19-0192', '19-0371', '19-0405', '19-0514', '19-0573',
+    '19-0643', '19-0655', '19-0747', '19-0825', '19-1109', '19-1118',
+    '19-1121', '19-1362', '19-1388', '19-1389', '19-1483', '19-1495',
+    '19-1496', '19-2004', '19-2118', '19-2202', '19-2260', '19-2315',
 )
-YEARS_TO_COPY = (2018, 2019)
+YEARS_TO_COPY = tuple(range(2014, 2020))
 SEGMENTATION_SUFFIX = '_trunk_cavities'
 SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 PROJECT_DIRECTORY = (SCRIPT_DIRECTORY.parent
@@ -67,8 +99,8 @@ def nifti_stem(path: Path) -> str | None:
     return None
 
 
-def green_cases_from_excel(path: Path) -> list[str]:
-    """Read the green rows of the merged workbook; never use old source columns."""
+def semi_healthy_cases_from_excel(path: Path) -> list[str]:
+    """Read the light-orange rows of the merged workbook; never use old source columns."""
     try:
         import openpyxl
     except ImportError as exc:
@@ -87,16 +119,14 @@ def green_cases_from_excel(path: Path) -> list[str]:
                     cell = row[id_column - 1]
                     fill = cell.fill
                     if (fill.patternType == 'solid' and fill.fgColor.type == 'rgb'
-                            and str(fill.fgColor.rgb)[-6:].upper() == 'C6EFCE'):
+                            and str(fill.fgColor.rgb)[-6:].upper() == 'FCE4D6'):
                         cid = case_id(str(cell.value or ''))
                         if cid is None:
-                            raise ValueError(f'Invalid green IRM number: {cell.value!r}')
+                            raise ValueError(f'Invalid light-orange IRM number: {cell.value!r}')
                         if 2000 + int(cid[:2]) in YEARS_TO_COPY:
                             selected.add(cid)
-                if not selected:
-                    raise ValueError('No green 2018/2019 rows found in the merged workbook.')
                 return sorted(selected)
-        raise ValueError('Use Herz_CT_2018_2024_Zusammengefuehrt.xlsx with its current green markings.')
+        raise ValueError('No merged IRM header found in this workbook.')
     finally:
         workbook.close()
 
@@ -158,11 +188,11 @@ def write_report(path: Path, records: list[dict[str, str]]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--data-dir', type=Path, default=PROJECT_DIRECTORY / 'data',
-                        help='Folder containing 2018 and 2019; default: project/data (parent of Scripts, or beside the script).')
-    parser.add_argument('--output-dir', type=Path, default=PROJECT_DIRECTORY / 'Healthy_Images',
-                        help='One flat destination folder; default: project/Healthy_Images (parent of Scripts, or beside the script).')
+                        help='Folder containing year folders 2014 through 2019; default: project/data (parent of Scripts, or beside the script).')
+    parser.add_argument('--output-dir', type=Path, default=PROJECT_DIRECTORY / 'Semi_Healthy_Images',
+                        help='One flat destination folder; default: project/Semi_Healthy_Images (parent of Scripts, or beside the script).')
     parser.add_argument('--dry-run', action='store_true', help='Preview matches; create no files or folders.')
-    parser.add_argument('--excel', type=Path, help='Optional newer merged workbook; only green 2018/2019 rows are used. Default: embedded 38 green cases.')
+    parser.add_argument('--excel', type=Path, nargs='+', help='Merged workbook(s); select light-orange 2014-2019 rows instead of embedded cases.')
     parser.add_argument('--ct-pattern', default='*OVERVIEW*',
                         help='CT filename filter (case insensitive); default: *OVERVIEW*, as in your screenshot.')
     args = parser.parse_args(argv)
@@ -173,12 +203,15 @@ def main(argv: list[str] | None = None) -> int:
     if output_root == data_root or data_root in output_root.parents or output_root in data_root.parents:
         parser.error('The destination must be separate from the source data tree.')
     try:
-        cases = green_cases_from_excel(args.excel.expanduser()) if args.excel else list(GREEN_IRM_NUMBERS)
+        cases = (sorted({cid for path in args.excel for cid in semi_healthy_cases_from_excel(path.expanduser())})
+                 if args.excel else list(SEMI_HEALTHY_IRM_NUMBERS))
+        if not cases:
+            raise ValueError('No light-orange 2014-2019 cases selected.')
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
     wanted = set(cases)
     case_files: dict[str, list[Path]] = {cid: [] for cid in cases}
-    print(f'Selected green cases: {len(cases)}\nSource: {data_root}\nDestination: {output_root}', flush=True)
+    print(f'Selected light-orange reserve cases: {len(cases)}\nSource: {data_root}\nDestination: {output_root}', flush=True)
     if args.dry_run:
         print('DRY RUN: no files or directories will be created.', flush=True)
     try:

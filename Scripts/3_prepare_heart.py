@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Prepare all matching CT/pericardium pairs from Healthy_Images.
+"""Prepare all matching CT/pericardium pairs from Semi_Healthy_Images.
 
-Defaults: project/Healthy_Images -> project/Healthy_Prepared/<CT filename stem>/.
+Defaults: project/Semi_Healthy_Images -> project/Semi_Healthy_Prepared/<CT filename stem>/.
 Outputs per scan: HU crop, masked normalized CT, original unbuffered mask.
 Each output is 208^3 at 1 mm. Native CT orientation is retained.
+Unmatched or ambiguous files are skipped and logged; valid pairs continue.
+Use --strict-pairing to stop the batch on any pairing issue.
 Dependencies: numpy, SimpleITK. Run from the project with:
     python Scripts/3_prepare_heart.py
 """
@@ -13,7 +15,9 @@ from pathlib import Path
 import tempfile
 import time
 
-PROJECT = Path('/home/fabianst/Documents/Semesterarbeit_DiffusionModelling')
+SCRIPT_DIRECTORY = Path(__file__).resolve().parent
+PROJECT = (SCRIPT_DIRECTORY.parent
+           if SCRIPT_DIRECTORY.name.lower() == 'scripts' else SCRIPT_DIRECTORY)
 TARGET_SIZE = (208, 208, 208)
 TARGET_SPACING = (1.0, 1.0, 1.0)
 MARGIN_MM = 15.0
@@ -34,7 +38,7 @@ def nifti_stem(path):
     return None
 
 
-def discover_pairs(folder):
+def discover_pairs(folder, strict=False):
     """Match full filename prefixes, not just patient IDs; refuse ambiguity."""
     index = {}
     for path in sorted(folder.rglob('*')):
@@ -59,9 +63,9 @@ def discover_pairs(folder):
                 errors.append(f'Unmatched NIfTI: {path}')
     if not pairs:
         errors.append('No CT/pericardium pairs found. Masks must be named <CT stem>_pericardium.nii[.gz].')
-    if errors:
+    if not pairs or (strict and errors):
         raise ValueError('Pairing check failed; no scans prepared:\n' + '\n'.join(errors))
-    return pairs
+    return pairs, errors
 
 
 def same_geometry(a, b):
@@ -178,20 +182,24 @@ def prepare_pair(stem, ct_path, mask_path, output_root, overwrite=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--input-dir', '--folder', type=Path, default=PROJECT / 'Healthy_Images')
-    parser.add_argument('--output-dir', type=Path, default=PROJECT / 'Healthy_Prepared')
+    parser.add_argument('--input-dir', '--folder', type=Path, default=PROJECT / 'Semi_Healthy_Images')
+    parser.add_argument('--output-dir', type=Path, default=PROJECT / 'Semi_Healthy_Prepared')
+    parser.add_argument('--strict-pairing', action='store_true',
+                        help='Stop before processing if any NIfTI is unmatched or ambiguous.')
     parser.add_argument('--overwrite', action='store_true', help='Regenerate existing case outputs.')
     parser.add_argument('--dry-run', action='store_true', help='Check filename pairing only; write nothing.')
     args = parser.parse_args()
     source, output = args.input_dir.expanduser().resolve(), args.output_dir.expanduser().resolve()
     if not source.is_dir():
-        parser.error(f'Input folder not found: {source}. Use --input-dir /path/to/Healthy_Images')
+        parser.error(f'Input folder not found: {source}. Use --input-dir /path/to/Semi_Healthy_Images')
     if output == source or source in output.parents or output in source.parents:
         parser.error('Input and output must be separate folders, neither inside the other.')
     try:
-        pairs = discover_pairs(source)
+        pairs, pairing_issues = discover_pairs(source, strict=args.strict_pairing)
     except ValueError as exc:
         parser.error(str(exc))
+    for issue in pairing_issues:
+        print(f'PAIRING WARNING (skipped): {issue}', flush=True)
     print(f'Input: {source}\nOutput: {output}\nMatched CT/mask pairs: {len(pairs)}', flush=True)
     print(f'Grid: {TARGET_SIZE}; spacing: {TARGET_SPACING} mm; margin: {MARGIN_MM:g} mm; '
           f'buffer: {BUFFER_VOXELS} mm; HU range: [{HU_MIN:g}, {HU_MAX:g}]', flush=True)
@@ -205,6 +213,10 @@ def main():
     import SimpleITK as sitk
     output.mkdir(parents=True, exist_ok=True)
     records, errors = [], 0
+    for issue in pairing_issues:
+        record = dict.fromkeys(REPORT_FIELDS, '')
+        record.update(status='pairing_issue', note=issue)
+        records.append(record)
     started = time.perf_counter()
     for number, (stem, ct, mask) in enumerate(pairs, 1):
         print(f'[{number}/{len(pairs)}] {stem}', flush=True)
@@ -225,8 +237,8 @@ def main():
     prepared = sum(r['status'] == 'prepared' for r in records)
     skipped = sum(r['status'] == 'skipped' for r in records)
     print(f'Finished in {time.perf_counter() - started:.1f} s: '
-          f'{prepared} prepared, {skipped} existing, {errors} errors.\nReport: {report}', flush=True)
-    return 2 if errors else 0
+          f'{prepared} prepared, {skipped} existing, {errors} errors, {len(pairing_issues)} pairing warnings.\nReport: {report}', flush=True)
+    return 2 if errors or pairing_issues else 0
 
 
 if __name__ == '__main__':
