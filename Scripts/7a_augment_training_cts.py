@@ -83,6 +83,32 @@ def check_splits(manifest):
 def touches_edge(a):
     return any(face.any() for face in (a[0], a[-1], a[:,0], a[:,-1], a[:,:,0], a[:,:,-1]))
 
+def validate_output_location(data, output, splits):
+    """Protect image folders while allowing outputs under a project-level root.
+
+    Combined manifests use PROJECT as data_root, with CTs under
+    Healthy_Prepared/ and Semi_Healthy_Prepared/. Outputs under PROJECT/data/
+    are separate from those image folders and must be allowed.
+    """
+    data, output = data.resolve(), output.resolve()
+    if output == data or output in data.parents:
+        raise ValueError('Output must not be the source root or one of its parent folders.')
+    source_folders = set()
+    for records in splits.values():
+        for record in records:
+            for key in ('ct','mask'):
+                relative = Path(record[key])
+                source = (data / relative).resolve()
+                if relative.is_absolute() or data not in source.parents:
+                    raise ValueError(f'Unsafe source path: {relative}')
+                # Protect each top-level source image folder. Flat source files
+                # protect their parent instead.
+                folder = (data/relative.parts[0]).resolve() if len(relative.parts)>1 else data
+                source_folders.add(folder)
+    for folder in source_folders:
+        if output == folder or folder in output.parents or output in folder.parents:
+            raise ValueError(f'Choose an output folder separate from source image folder: {folder}')
+
 def main():
     args = arguments()
     import numpy as np
@@ -93,8 +119,7 @@ def main():
     splits = check_splits(source)
     data = (args.data_dir or Path(source['data_root'])).expanduser().resolve()
     output = args.output_dir.expanduser().resolve()
-    if output == data or data in output.parents or output in data.parents:
-        raise ValueError('Choose an output folder separate from the source CT folder.')
+    validate_output_location(data, output, splits)
     if output.exists() and any(output.iterdir()):
         raise ValueError('Output is not empty. Use a NEW --output-dir to avoid mixing runs.')
     output.mkdir(parents=True, exist_ok=True)
