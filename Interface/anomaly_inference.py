@@ -1,0 +1,224 @@
+"""Single prepared-case frozen AE + diffusion inference, derived from script 10.
+
+Run only in the existing CUDA training environment. This module imports no Qt.
+It preserves the native prepared grid and uses the checkpoint's architecture,
+EMA inference state, scheduler and verified original training latent scaling.
+"""
+import argparse
+import hashlib
+import json
+import math
+import time
+from pathlib import Path
+
+
+def sha(path):
+    digest=hashlib.sha256()
+    with Path(path).open('rb') as handle:
+        for block in iter(lambda:handle.read(8*1024*1024),b''):digest.update(block)
+    return digest.hexdigest()
+
+
+def write_json(path,data):
+    path=Path(path)
+    temp=path.with_suffix(path.suffix+'.tmp')
+    temp.write_text(json.dumps(data,indent=2,allow_nan=False),encoding='utf-8')
+    temp.replace(path)
+
+
+def event(stage,done=0,total=0):
+    print('@ANOMALY '+json.dumps(dict(stage=stage,done=done,total=total)),flush=True)
+
+
+def read_inputs(ct_path,mask_path):
+    import numpy as np
+    import SimpleITK as sitk
+    ct=sitk.ReadImage(str(ct_path));mask=sitk.ReadImage(str(mask_path))
+    for image in (ct,mask):
+        if (image.GetDimension()!=3 or image.GetNumberOfComponentsPerPixel()!=1
+                or image.GetSize()!=(208,208,208)
+                or not np.allclose(image.GetSpacing(),(1,1,1),atol=1e-5,rtol=0)):
+            raise ValueError('Inference requires prepared scalar 208³, 1-mm CT and mask.')
+    if any(not np.allclose(getattr(ct,key)(),getattr(mask,key)(),atol=1e-5,rtol=0)
+           for key in ('GetSize','GetSpacing','GetOrigin','GetDirection')):
+        raise ValueError('Native prepared CT and mask geometry must match exactly.')
+    x=sitk.GetArrayFromImage(ct).astype(np.float32)
+    labels=sitk.GetArrayFromImage(mask)
+    if not np.isfinite(x).all() or x.min()<0 or x.max()>1 or x.min()==x.max():
+        raise ValueError('Expected a nonconstant prepared CT normalized to [0,1], not HU data.')
+    if not np.isfinite(labels).all() or not np.isin(labels,(0,1)).all() or not labels.any():
+        raise ValueError('Expected a nonempty binary pericardium mask.')
+    return ct,x,labels>0
+
+
+def validate_provenance(manifest_path,scale_path,saved,ae_saved,ae_path):
+    manifest=json.loads(Path(manifest_path).read_text(encoding='utf-8'))
+    scaling=json.loads(Path(scale_path).read_text(encoding='utf-8'))
+    if (manifest.get('status')!='complete' or manifest.get('encoding')!='latent_mean'
+            or manifest.get('stored_values')!='raw_unscaled'
+            or scaling.get('scale_applied_to_saved_arrays') is not False
+            or scaling.get('mean_subtracted') is not False
+            or scaling.get('scope')!='training_split_only'):
+        raise ValueError('Expected original complete mean-latent export and training-only raw scaling metadata.')
+    for key in ('checkpoint_sha256','dataset_fingerprint'):
+        if scaling[key]!=manifest[key]:raise ValueError('Scaling/export provenance mismatch.')
+    factor=float(scaling['scale_factor'])
+    if not math.isfinite(factor) or factor<=0 or tuple(manifest['latent_shape_czyx'])!=(4,52,52,52):
+        raise ValueError('Unexpected latent shape or scale factor.')
+    signature=hashlib.sha256(Path(manifest_path).read_bytes()+Path(scale_path).read_bytes()).hexdigest()
+    if (saved['autoencoder_sha256']!=manifest['checkpoint_sha256']
+            or saved['core_config']['latent_export_signature']!=signature
+            or not math.isclose(float(saved['scale_factor']),factor,rel_tol=1e-7)
+            or tuple(saved['latent_shape'])!=tuple(manifest['latent_shape_czyx'])):
+        raise ValueError('Diffusion checkpoint, frozen AE and latent export do not match.')
+    if sha(ae_path)!=manifest['checkpoint_sha256']:
+        raise ValueError('Selected autoencoder does not match the frozen training checkpoint SHA256.')
+    if json.dumps(ae_saved['model_config'],sort_keys=True)!=json.dumps(manifest['model_config'],sort_keys=True):
+        raise ValueError('Autoencoder architecture differs from the latent export.')
+    config=saved['scheduler_config']
+    if (config.get('prediction_type')!='epsilon' or config.get('clip_sample') is not False
+            or config.get('num_train_timesteps')!=1000):
+        raise ValueError('Expected the trained 1000-step epsilon/unclipped scheduler.')
+    return manifest,factor
+
+
+def load_models(args):
+    import torch
+    if not torch.cuda.is_available():
+        raise RuntimeError('Select the existing CUDA training Python environment; inference requires your NVIDIA GPU.')
+    from generative.networks.nets import AutoencoderKL,DiffusionModelUNet
+    from generative.networks.schedulers import DDIMScheduler
+    event('Loading and checking frozen model checkpoints')
+    root=Path(args.latent_dir)
+    # These are the user's trusted training checkpoints, including their saved configs.
+    saved=torch.load(args.diffusion,map_location='cpu',weights_only=False)
+    ae_saved=torch.load(args.autoencoder,map_location='cpu',weights_only=False)
+    manifest,factor=validate_provenance(root/'latent_manifest.json',root/'latent_scaling.json',
+                                       saved,ae_saved,args.autoencoder)
+    ae=AutoencoderKL(**ae_saved['model_config']).to('cuda').eval().requires_grad_(False)
+    ae.load_state_dict(ae_saved['model_state_dict'],strict=True)
+    model=DiffusionModelUNet(**saved['model_config']).to('cuda').eval().requires_grad_(False)
+    model.load_state_dict(saved['model_state_dict'],strict=True)
+    membership={}
+    for source,splits in [('export',manifest.get('splits',{})),('diffusion',saved.get('splits',{})),('autoencoder',ae_saved.get('splits',{}))]:
+        membership[source]=[name for name,records in splits.items() if isinstance(records,list)
+                            and any(r.get('patient')==args.patient for r in records)]
+    info=dict(diffusion_checkpoint=str(Path(args.diffusion).resolve()),diffusion_sha256=sha(args.diffusion),
+              autoencoder=str(Path(args.autoencoder).resolve()),autoencoder_sha256=manifest['checkpoint_sha256'],
+              scale_factor=factor,epoch=saved['training_state']['completed_epochs'],
+              weights=saved.get('weights_for_inference','checkpoint_model_state_dict'),
+              autoencoder_model_config=ae_saved['model_config'],diffusion_model_config=saved['model_config'],
+              scheduler_config=saved['scheduler_config'],amp=bool(saved['core_config']['amp']),
+              known_patient_split_membership=membership,
+              latent_manifest_sha256=sha(root/'latent_manifest.json'),latent_scaling_sha256=sha(root/'latent_scaling.json'))
+    return dict(torch=torch,ae=ae,model=model,scheduler=DDIMScheduler,device='cuda',factor=factor,
+                amp=info['amp'],encode_amp=bool(manifest.get('amp',True)),info=info)
+
+
+def run_case(args,context,progress=event):
+    """Numerical inference uses the same full reverse chain as script 10."""
+    import numpy as np
+    import SimpleITK as sitk
+    torch=context['torch'];device=context['device'];ae=context['ae'];model=context['model']
+    factor=context['factor'];use_amp=context['amp']
+    ct,x,fg=read_inputs(args.input_ct,args.mask)
+    output=Path(args.output_dir)
+    output.mkdir(parents=True,exist_ok=True)
+    paths={key:str(output/name) for key,name in dict(
+        reconstruction='mean_reconstruction.nii.gz',error='mean_absolute_error.nii.gz',
+        error_pericardium='mean_absolute_error_pericardium.nii.gz',
+        ae_reconstruction='autoencoder_only_reconstruction.nii.gz',ae_error='autoencoder_only_error.nii.gz',
+        ae_error_pericardium='autoencoder_only_error_pericardium.nii.gz',
+        variability='seed_variability_std_pericardium.nii.gz').items()}
+    report=dict(status='running',purpose='interactive_frozen_model_reconstruction_error',
+                patient=args.patient,input_ct=str(args.input_ct),mask=str(args.mask),
+                ct_sha256=sha(args.input_ct),mask_sha256=sha(args.mask),noise_level=args.noise_level,
+                seeds=args.seeds,sampling_grid_steps=1000,ddim_eta=0.,
+                native_grid=dict(size=ct.GetSize(),spacing=ct.GetSpacing(),origin=ct.GetOrigin(),direction=ct.GetDirection()),
+                outputs=paths,**context['info'],
+                interpretation='Exploratory reconstruction errors, not disease probabilities or a calibrated diagnosis. '
+                               'Known training/validation/test membership is recorded; this viewer run is not held-out evaluation.')
+    started=time.monotonic()
+    write_json(output/'run_report.json',report)
+    def write(values,path):
+        if values.shape!=x.shape or not np.isfinite(values).all():raise ValueError('Invalid reconstructed output.')
+        image=sitk.GetImageFromArray(np.asarray(values,dtype=np.float32));image.CopyInformation(ct)
+        sitk.WriteImage(image,str(path),True)
+    def decode(z):
+        with torch.amp.autocast(device_type=device,enabled=use_amp):
+            values=ae.decode(z/factor)[0,0].float().cpu().numpy()
+        if values.shape!=x.shape or not np.isfinite(values).all():raise ValueError('Non-finite or wrong-size reconstruction.')
+        return values
+    try:
+        with torch.inference_mode():
+            progress('Encoding the prepared CT with the frozen autoencoder')
+            tensor=torch.from_numpy(np.ascontiguousarray(x))[None,None].to(device)
+            with torch.amp.autocast(device_type=device,enabled=context['encode_amp']):
+                raw,_=ae.encode(tensor)
+            z=raw.float()*factor
+            if tuple(z.shape[1:])!=(4,52,52,52) or not torch.isfinite(z).all():
+                raise ValueError('Unexpected/non-finite encoded latent.')
+            del tensor,raw
+            progress('Creating the autoencoder baseline')
+            baseline=decode(z);baseline_error=np.abs(baseline-x)
+            write(baseline,paths['ae_reconstruction']);write(baseline_error,paths['ae_error'])
+            write(baseline_error*fg,paths['ae_error_pericardium'])
+            mean,m2,mean_error=(np.zeros_like(x) for _ in range(3))
+            total=(args.noise_level+1)*len(args.seeds)
+            for n,seed in enumerate(args.seeds,1):
+                sampler=context['scheduler'](**context['info']['scheduler_config'])
+                sampler.set_timesteps(num_inference_steps=1000)
+                chain=[int(t) for t in sampler.timesteps if int(t)<=args.noise_level]
+                if chain!=list(range(args.noise_level,-1,-1)):
+                    raise ValueError('Expected exact consecutive DDIM steps from selected noise level to zero.')
+                patient_seed=int(hashlib.sha256(args.patient.encode()).hexdigest()[:8],16)
+                generator=torch.Generator(device=device).manual_seed((patient_seed+seed)%2**32)
+                noise=torch.randn(z.shape,device=device,generator=generator)
+                t=torch.full((1,),args.noise_level,device=device,dtype=torch.long)
+                current=sampler.add_noise(original_samples=z,noise=noise,timesteps=t)
+                for index,step in enumerate(chain,1):
+                    t=torch.full((1,),step,device=device,dtype=torch.long)
+                    with torch.amp.autocast(device_type=device,enabled=use_amp):prediction=model(current,timesteps=t)
+                    current,_=sampler.step(prediction.float(),step,current.float(),eta=0.)
+                    done=(n-1)*len(chain)+index
+                    if index==1 or index%5==0 or index==len(chain):
+                        progress(f'Diffusion seed {n}/{len(args.seeds)} · timestep {step}',done,total)
+                decoded=decode(current);error=np.abs(decoded-x)
+                delta=decoded-mean;mean+=delta/n;m2+=delta*(decoded-mean);mean_error+=(error-mean_error)/n
+                del current,prediction,noise
+            progress('Saving reconstruction and error maps',total,total)
+            write(mean,paths['reconstruction']);write(mean_error,paths['error'])
+            write(mean_error*fg,paths['error_pericardium'])
+            write(np.sqrt(np.maximum(m2/len(args.seeds),0))*fg,paths['variability'])
+        report.update(status='complete',reverse_steps_per_seed=args.noise_level+1,
+                      runtime_seconds=time.monotonic()-started,
+                      metrics=dict(autoencoder_cardiac_mae=float(baseline_error[fg].mean()),
+                                   diffusion_cardiac_mae=float(mean_error[fg].mean())),
+                      error_definition='Mean of absolute residuals across individual seed reconstructions, not absolute error of the mean reconstruction.',
+                      seed_std_definition='Population standard deviation across seed reconstructions; not calibrated uncertainty.')
+        write_json(output/'run_report.json',report)
+        return paths
+    except BaseException as exc:
+        report.update(status='failed',error=str(exc),runtime_seconds=time.monotonic()-started)
+        write_json(output/'run_report.json',report)
+        raise
+
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    for name in ('input-ct','mask','autoencoder','diffusion','latent-dir','output-dir'):
+        parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--patient',required=True)
+    parser.add_argument('--noise-level',type=int,default=250)
+    parser.add_argument('--seeds',type=int,nargs='+',default=[42,123,456])
+    args=parser.parse_args()
+    if not 1<=args.noise_level<=999 or any(not 0<=s<2**32 for s in args.seeds):parser.error('Invalid noise timestep or seeds.')
+    args.seeds=list(dict.fromkeys(args.seeds))
+    if Path(args.output_dir).exists() and any(Path(args.output_dir).iterdir()):
+        parser.error('Inference output must be empty; previous outputs will not be overwritten.')
+    read_inputs(args.input_ct,args.mask)
+    run_case(args,load_models(args))
+    event('Anomaly maps saved')
+
+
+if __name__=='__main__':main()

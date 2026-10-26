@@ -1,0 +1,370 @@
+"""Shared Qt styling and vector icons for the desktop interface."""
+from pathlib import Path
+from PySide6 import QtCore, QtGui, QtWidgets
+
+ICONS = {
+    'nifti': '<path d="M7 3h9l5 5v18H7z"/><path d="M16 3v6h5M11 14h6M11 18h6M11 22h4"/><path d="M3 8v21h15"/>',
+    'dicom': '<path d="M3 8h10l3 3h13v15H3z"/><path d="M3 8V5h9l3 3h11v3"/><rect x="9" y="15" width="6" height="6" rx="1"/><path d="M19 16h6M19 20h6"/>',
+    'prepare': '<path d="M16 27S4 20 4 12a7 7 0 0 1 12-5 7 7 0 0 1 12 5c0 8-12 15-12 15z"/><path d="M8 16h5l2-5 3 10 2-5h4"/>',
+    'back': '<path d="M27 16H6m8-8-8 8 8 8"/>',
+    'home': '<path d="M4 14 16 4l12 10M7 12v16h7v-9h4v9h7V12"/>',
+    'mask': '<path d="M8 6c5-3 13-1 16 4s3 13-2 17-14 0-17-6S3 10 8 6z"/><path d="m10 16 4 4 8-9"/>',
+    'center': '<path d="M3 12V5h7M22 5h7v7M29 22v7h-7M10 29H3v-7M16 10v12M10 16h12"/>',
+    'arrow': '<path d="M5 16h21m-8-8 8 8-8 8"/>',
+    'cube': '<path d="m16 3 12 7v13l-12 7-12-7V10zM4 10l12 7 12-7M16 17v13M10 6l12 7"/>',
+    'slice': '<rect x="4" y="4" width="24" height="24" rx="4"/><path d="M4 12h24M12 12v16"/>',
+}
+
+
+def icon(kind, color='#3268DF', size=24):
+    from PySide6 import QtSvg
+    paths = ICONS.get(kind, ICONS['nifti'])
+    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" stroke="{color}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">{paths}</svg>'
+    pixmap = QtGui.QPixmap(size*2,size*2)
+    pixmap.fill(QtCore.Qt.GlobalColor.transparent)
+    renderer = QtSvg.QSvgRenderer(QtCore.QByteArray(svg.encode()))
+    painter = QtGui.QPainter(pixmap)
+    renderer.render(painter)
+    painter.end()
+    pixmap.setDevicePixelRatio(2)
+    return QtGui.QIcon(pixmap)
+
+
+def label(text, name=None, wrap=False):
+    widget = QtWidgets.QLabel(text)
+    widget.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+    widget.setWordWrap(wrap)
+    if name:
+        widget.setObjectName(name)
+    return widget
+
+
+class ElidedLabel(QtWidgets.QLabel):
+    """Keep long CT filenames readable without forcing the window wider."""
+    def __init__(self, text='', parent=None):
+        super().__init__(parent)
+        self.full_text = ''
+        self.setMinimumWidth(0)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Preferred)
+        self.setText(text)
+
+    def setText(self, text):
+        self.full_text = text
+        self.setToolTip(text)
+        self._update()
+
+    def _update(self):
+        super().setText(self.fontMetrics().elidedText(self.full_text,QtCore.Qt.TextElideMode.ElideMiddle,max(20,self.width())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update()
+
+
+def section(layout, title):
+    heading = label(title,'sectionTitle')
+    layout.addSpacing(10)
+    layout.addWidget(heading)
+    return heading
+
+
+def field(layout, title, control):
+    layout.addWidget(label(title,'fieldLabel'))
+    layout.addWidget(control)
+
+
+def scroll_panel(widget,event):
+    """Route wheel motion past settings inputs to the enclosing scroll area."""
+    parent=widget.parentWidget()
+    while parent is not None:
+        if isinstance(parent,QtWidgets.QAbstractScrollArea):
+            viewport=parent.viewport()
+            position=viewport.mapFromGlobal(event.globalPosition().toPoint())
+            forwarded=QtGui.QWheelEvent(QtCore.QPointF(position),event.globalPosition(),
+                event.pixelDelta(),event.angleDelta(),event.buttons(),event.modifiers(),
+                event.phase(),event.inverted(),event.source())
+            QtWidgets.QApplication.sendEvent(viewport,forwarded)
+            event.accept()
+            return
+        parent=parent.parentWidget()
+    event.ignore()
+
+
+class CompactSpinBox(QtWidgets.QDoubleSpinBox):
+    """Editable precision without padded decimals or accidental wheel changes."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setKeyboardTracking(False)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+        self.lineEdit().installEventFilter(self)
+
+    def textFromValue(self,value):
+        text=super().textFromValue(value)
+        point=self.locale().decimalPoint()
+        if point in text:
+            text=text.rstrip(self.locale().zeroDigit()).rstrip(point)
+        return text
+
+    def wheelEvent(self,event):
+        scroll_panel(self,event)
+
+    def eventFilter(self,watched,event):
+        if watched is self.lineEdit() and event.type()==QtCore.QEvent.Type.Wheel:
+            scroll_panel(self,event)
+            return True
+        return super().eventFilter(watched,event)
+
+
+class SafeComboBox(QtWidgets.QComboBox):
+    """Scrolling a closed dropdown scrolls its containing panel."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self,event):
+        scroll_panel(self,event)
+
+
+class CollapsibleSection(QtWidgets.QWidget):
+    def __init__(self,title,expanded=False,parent=None):
+        super().__init__(parent)
+        layout=QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(0,0,0,0)
+        layout.setSpacing(0)
+        self.header=QtWidgets.QToolButton()
+        self.header.setObjectName('sectionToggle')
+        self.header.setText(title.replace('&','&&'))
+        self.header.setAccessibleName(title)
+        self.header.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.header.setCheckable(True)
+        self.header.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,QtWidgets.QSizePolicy.Policy.Fixed)
+        self.header.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        layout.addWidget(self.header)
+        self.body=QtWidgets.QWidget()
+        self.body_layout=QtWidgets.QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(0,12,0,10)
+        self.body_layout.setSpacing(9)
+        layout.addWidget(self.body)
+        self.header.toggled.connect(self.set_expanded)
+        self.set_expanded(expanded)
+
+    def set_expanded(self,expanded):
+        self.header.setChecked(expanded)
+        self.header.setArrowType(QtCore.Qt.ArrowType.DownArrow if expanded else QtCore.Qt.ArrowType.RightArrow)
+        self.header.setAccessibleDescription('Expanded' if expanded else 'Collapsed')
+        self.body.setVisible(expanded)
+        self.updateGeometry()
+
+    def is_expanded(self):
+        return self.header.isChecked()
+
+
+def fold(layout,title,expanded=False):
+    group=CollapsibleSection(title,expanded)
+    layout.addWidget(group)
+    return group
+
+
+class SlimSlider(QtWidgets.QSlider):
+    """Paint a consistent thin slider while preserving Qt's input behavior."""
+    def wheelEvent(self,event):
+        scroll_panel(self,event)
+
+    def sizeHint(self):
+        return QtCore.QSize(160,24)
+
+    def paintEvent(self, event):
+        option = QtWidgets.QStyleOptionSlider()
+        self.initStyleOption(option)
+        dark = bool(self.property('dark'))
+        enabled = self.isEnabled()
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+        track = QtCore.QRectF(9,self.height()/2-2,max(1,self.width()-18),4)
+        position = QtWidgets.QStyle.sliderPositionFromValue(self.minimum(),self.maximum(),
+            self.value(),int(track.width()),option.upsideDown)
+        color = QtGui.QColor('#71A9F7' if dark else '#3268DF') if enabled else QtGui.QColor('#BBC8D9')
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QColor('#2A3B50' if dark else '#E1E8F1'))
+        painter.drawRoundedRect(track,2,2)
+        painter.setBrush(color)
+        filled = QtCore.QRectF(track)
+        if option.upsideDown:
+            filled.setLeft(track.left()+position)
+        else:
+            filled.setRight(track.left()+position)
+        painter.drawRoundedRect(filled,2,2)
+        center = QtCore.QPointF(track.left()+position,self.height()/2)
+        if self.hasFocus():
+            glow = QtGui.QColor(color)
+            glow.setAlpha(45)
+            painter.setBrush(glow)
+            painter.drawEllipse(center,11,11)
+        painter.setPen(QtGui.QPen(QtGui.QColor('#101B29' if dark else '#FFFFFF'),2))
+        painter.setBrush(color)
+        painter.drawEllipse(center,7,7)
+
+
+class AdaptiveStack(QtWidgets.QStackedWidget):
+    """Let each settings page scroll according to its own contents."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.currentChanged.connect(lambda _:self.updateGeometry())
+
+    def sizeHint(self):
+        return self.currentWidget().sizeHint() if self.currentWidget() else super().sizeHint()
+
+    def minimumSizeHint(self):
+        return self.currentWidget().minimumSizeHint() if self.currentWidget() else super().minimumSizeHint()
+
+
+def percentage(layout, title, value):
+    row = QtWidgets.QHBoxLayout()
+    row.addWidget(label(title,'fieldLabel'))
+    row.addStretch()
+    number = label(f'{value}%','valueLabel')
+    row.addWidget(number)
+    layout.addLayout(row)
+    slider = SlimSlider(QtCore.Qt.Orientation.Horizontal)
+    slider.setFixedHeight(24)
+    slider.setRange(0,100)
+    slider.setValue(value)
+    slider.valueChanged.connect(lambda v:number.setText(f'{v}%'))
+    layout.addWidget(slider)
+    return slider,number
+
+
+class LaunchCard(QtWidgets.QPushButton):
+    def __init__(self, title, description, action, kind, tone='blue', parent=None):
+        super().__init__(parent)
+        self.setObjectName('launchCard')
+        self.setProperty('tone',tone)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription(description)
+        self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.setMinimumSize(256,304)
+        self.setMaximumWidth(344)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,QtWidgets.QSizePolicy.Policy.Fixed)
+        colors={'blue':'#3268DF','teal':'#167F86','violet':'#7660C5'}
+        box=QtWidgets.QVBoxLayout(self)
+        box.setContentsMargins(28,28,28,24)
+        box.setSpacing(0)
+        tile=QtWidgets.QLabel()
+        tile.setObjectName('cardIcon')
+        tile.setProperty('tone',tone)
+        tile.setFixedSize(64,64)
+        tile.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        tile.setPixmap(icon(kind,colors[tone],36).pixmap(36,36))
+        box.addWidget(tile)
+        box.addSpacing(24)
+        box.addWidget(label(title,'cardTitle'))
+        box.addSpacing(10)
+        box.addWidget(label(description,'cardDescription',True))
+        box.addStretch(1)
+        row=QtWidgets.QHBoxLayout()
+        row.addWidget(label(action,'cardAction'))
+        row.addStretch()
+        arrow=QtWidgets.QLabel()
+        arrow.setPixmap(icon('arrow',colors[tone],21).pixmap(21,21))
+        row.addWidget(arrow)
+        box.addLayout(row)
+        # The complete card is one keyboard- and mouse-accessible button.
+        for child in self.findChildren(QtWidgets.QWidget):
+            child.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+
+def apply_theme(window):
+    asset_dir = (Path(__file__).parent/'assets').as_posix()
+    window.setStyleSheet('''
+        QWidget { color:#233249; font-family:"Inter","Noto Sans","DejaVu Sans",sans-serif; font-size:13px; }
+        QMainWindow, QWidget#appRoot, QWidget#homePage { background:#F4F7FB; }
+        QDialog { background:#F7F9FC; }
+        QMenuBar { background:white; border-bottom:1px solid #E0E7F0; }
+        QMenuBar::item { padding:5px 12px; }
+        QMenuBar::item:selected { background:#ECF2FF; }
+        QMenu { background:white; border:1px solid #D6DFEB; padding:5px; }
+        QMenu::item { padding:8px 24px; }
+        QMenu::item:selected { background:#ECF2FF; color:#285CC8; }
+        QWidget#workspace { background:#F4F7FB; }
+        QFrame#header { background:white; border-bottom:1px solid #DEE5EE; }
+        QLabel#brand { font-size:17px; font-weight:700; color:#14263F; }
+        QLabel#heading { font-size:19px; font-weight:650; color:#14263F; }
+        QLabel#subtle, QLabel#fieldHint { color:#63748C; font-size:12px; }
+        QLabel#sectionTitle { font-size:13px; font-weight:700; color:#283D58; padding-top:4px; padding-bottom:5px; }
+        QLabel#fieldLabel { color:#52647D; font-size:12px; }
+        QLabel#valueLabel { color:#3268DF; font-size:12px; font-weight:600; }
+        QLabel#chip { background:#EBF1F8; color:#48607D; border-radius:5px; padding:5px 9px; font-size:11px; }
+        QLabel#fileTitle { color:#20334E; font-size:14px; font-weight:600; }
+        QLabel#error { color:#B64042; }
+        QFrame#sidebar { background:white; border:1px solid #E0E6EF; border-radius:12px; }
+        QScrollArea { background:transparent; border:none; }
+        QScrollArea > QWidget > QWidget { background:transparent; }
+        QPushButton, QToolButton { background:white; border:1px solid #D6DFEB; border-radius:7px;
+            padding:8px 12px; min-height:18px; color:#334A68; font-weight:500; }
+        QPushButton:hover, QToolButton:hover { background:#F0F5FF; border-color:#94B2EC; color:#244C99; }
+        QPushButton:pressed, QToolButton:pressed { background:#E6EEFC; }
+        QPushButton:focus, QToolButton:focus { border:2px solid #3268DF; padding:7px 11px; }
+        QPushButton:disabled, QToolButton:disabled { color:#9AA8BA; background:#F5F7FA; border-color:#E4EAF2; }
+        QPushButton[primary="true"] { background:#3268DF; border-color:#3268DF; color:white; }
+        QPushButton[primary="true"]:hover { background:#2558C6; border-color:#2558C6; }
+        QPushButton[primary="true"]:disabled { background:#D9E3F7; border-color:#D9E3F7; color:#879BBF; }
+        QPushButton[danger="true"] { color:#A84C55; }
+        QToolButton#sectionToggle { text-align:left; background:#F5F8FC; border:1px solid #E3EAF3;
+            color:#29405F; font-size:13px; font-weight:600; padding:10px 8px; border-radius:7px; }
+        QToolButton#sectionToggle:hover { background:#EEF3FC; border-color:#B8CDED; }
+        QToolButton#sectionToggle:checked { background:#ECF2FF; border-color:#CCDAF3; color:#285CC8; }
+        QToolButton#sectionToggle:focus { border-color:#3268DF; }
+        QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox { background:white; color:#233249;
+            border:1px solid #D6DFEB; border-radius:6px; min-height:18px; padding:8px; selection-background-color:#3268DF; }
+        QLineEdit:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color:#3268DF; }
+        QComboBox::drop-down { width:23px; border:none; }
+        QComboBox::down-arrow { image:url(@assets@/chevron_down.svg); width:12px; height:12px; }
+        QDoubleSpinBox { padding-right:25px; }
+        QDoubleSpinBox::up-button { subcontrol-origin:border; subcontrol-position:top right; width:22px; border:none; background:transparent; }
+        QDoubleSpinBox::down-button { subcontrol-origin:border; subcontrol-position:bottom right; width:22px; border:none; background:transparent; }
+        QDoubleSpinBox::up-arrow { image:url(@assets@/chevron_up.svg); width:12px; height:12px; }
+        QDoubleSpinBox::down-arrow { image:url(@assets@/chevron_down.svg); width:12px; height:12px; }
+        QComboBox QAbstractItemView { background:white; color:#233249; selection-background-color:#E6EEFC; selection-color:#244C99; padding:5px; }
+        QCheckBox { color:#334A68; spacing:8px; min-height:24px; }
+        QCheckBox::indicator { width:16px; height:16px; border:1px solid #BCCADE; border-radius:4px; background:white; }
+        QCheckBox::indicator:checked { border-color:#3268DF; background:#3268DF; image:url(@assets@/check.svg); }
+        QCheckBox::indicator:disabled { background:#EEF2F7; border-color:#D7E0EC; }
+        QSlider { background:transparent; border:none; }
+        QSlider::groove:horizontal { background:#E1E8F1; height:4px; min-height:4px; max-height:4px; border-radius:2px; }
+        QSlider::sub-page:horizontal { background:#3268DF; height:4px; border-radius:2px; }
+        QSlider::add-page:horizontal { background:#E1E8F1; height:4px; border-radius:2px; }
+        QSlider::handle:horizontal { background:#3268DF; border:2px solid white; width:13px; height:13px; margin:-6px 0; border-radius:8px; }
+        QSlider::handle:horizontal:hover { background:#184BB6; }
+        QSlider:disabled::groove:horizontal { background:#EDF1F6; }
+        QSlider:disabled::handle:horizontal { background:#B9C6D7; }
+        QTabWidget::pane { border:none; background:transparent; }
+        QTabBar::tab { background:transparent; color:#64748C; padding:12px 19px; border-bottom:3px solid transparent; font-weight:600; }
+        QTabBar::tab:selected { color:#285CC8; border-bottom:3px solid #3268DF; }
+        QTabBar::tab:hover { background:#EBF1FB; }
+        QWidget#slicePanel { background:#101B29; border:1px solid #223247; border-radius:9px; }
+        QWidget#slicePanel QLabel { color:#DCE6F2; background:transparent; border:none; }
+        QWidget#slicePanel QSlider::groove:horizontal { background:#2A3B50; }
+        QWidget#slicePanel QSlider::handle:horizontal { border-color:#101B29; background:#71A9F7; }
+        QLabel#sliceTitle { font-size:12px; font-weight:600; padding:5px 0; }
+        QWidget#slicePanel QLabel#slicePosition { color:#81B4CB; font-size:11px; }
+        QFrame#processingPanel { background:white; border:1px solid #E0E6EF; border-radius:10px; }
+        QPlainTextEdit { background:#F9FBFE; color:#344760; border:1px solid #DFE6F0; border-radius:6px; padding:8px; font-family:"DejaVu Sans Mono",monospace; font-size:11px; }
+        QProgressBar { background:#E7EDF7; border:none; border-radius:3px; height:5px; max-height:5px; color:transparent; }
+        QProgressBar::chunk { background:#3268DF; border-radius:3px; }
+        QScrollBar:vertical { background:transparent; width:8px; margin:2px; }
+        QScrollBar::handle:vertical { background:#CCD6E4; border-radius:3px; min-height:24px; }
+        QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical { height:0; }
+        QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical { background:transparent; }
+        QToolTip { background:#20334E; color:white; border:none; padding:7px; }
+        QPushButton#launchCard { min-height:304px; max-height:304px; min-width:256px; background:white; border:1px solid #DDE5F0; border-radius:17px; padding:0; }
+        QPushButton#launchCard:hover { border-color:#91AEE8; background:#FBFDFF; }
+        QPushButton#launchCard:pressed { background:#EEF4FF; border-color:#3268DF; }
+        QPushButton#launchCard:focus { border:2px solid #3268DF; padding:0; }
+        QPushButton#launchCard QLabel { background:transparent; border:none; }
+        QPushButton#launchCard QLabel#cardIcon { border-radius:15px; background:#EBF1FF; }
+        QPushButton#launchCard QLabel#cardIcon[tone="teal"] { background:#E7F4F2; }
+        QPushButton#launchCard QLabel#cardIcon[tone="violet"] { background:#F0EDFB; }
+        QLabel#cardTitle { font-size:21px; font-weight:650; color:#1B2D48; }
+        QLabel#cardDescription { font-size:13px; color:#5E7089; }
+        QLabel#cardAction { font-size:12px; font-weight:600; color:#3268DF; }
+    '''.replace('@assets@',asset_dir))

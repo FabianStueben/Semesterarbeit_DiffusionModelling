@@ -5,10 +5,10 @@
 /Healthy_Prepared/
 /Healthy_Latents/
 /Healthy_Augmented_Train/
-/Interface/
 /Interface_Results/
 /Semi_Healthy_Images/
 /Semi_Healthy_Prepared/
+/Pathological_Prepared/
 
 # Python virtual environments
 .venv/
