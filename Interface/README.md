@@ -1,4 +1,4 @@
-# Heart CT — frozen-model anomaly maps
+# Heart CT — cardiac anatomy and anomaly maps
 
 ## Install the update
 
@@ -9,6 +9,201 @@ Close the running application. Extract this archive into:
 Replace the files inside Interface when prompted. Keep your existing Interface/qt-libs directory and Python environments. This archive contains application files only; no scans, masks, environments or results are included. It includes the previous 3D clipping update.
 
 The interface needs no new packages. Model inference uses your existing CUDA training Python environment with PyTorch, monai-generative, SimpleITK and NumPy; these do not need to be installed in .venv-interface.
+
+## Prepare multiple CT scans
+
+1. Open **Prepare Mask** and click **Select scans…**. Select several original CT
+   NIfTI files with Ctrl/Shift. The source field shows how many scans are selected.
+2. Use **Edit queue…** to review full paths, add more files, add all NIfTI files
+   directly in a folder, or remove selected entries. Folder addition is not recursive;
+   review the queue and remove masks, reconstructions and already prepared scans.
+   Duplicate paths are removed. Different scans with the same filename are rejected
+   before processing; rename them to distinct case names first.
+3. Choose a common parent results directory and the usual GPU/CPU, Skip/Overwrite,
+   required heart-mask and optional effusion settings. These settings apply to each
+   scan. Click **Prepare N CT scans**. A single selected scan keeps the original
+   single-case workflow.
+4. Cases run sequentially, with one TotalSegmentator process at a time in this queue.
+   The progress bar counts finished cases; the case name and log identify the active
+   scan. The rotating/scanning preview switches to each new CT. A failed scan is
+   recorded and the next case continues; no modal error interrupts individual failures.
+5. **Batch queue / results…** opens the status table during processing. At completion
+   it opens automatically and the last successfully prepared case loads in the viewer.
+   Select any successful/reused row and click **Open selected case** to load its CT,
+   pericardium, heart parts and optional effusion without repeating preparation.
+   The results dialog also opens each case's folder and the batch report folder.
+
+**Cancel** stops the active segmentation process and prevents remaining cases from
+starting. Completed outputs are kept. The cancelled case and not-started cases are
+listed separately. To retry, select the same sources again with Skip existing outputs;
+completed steps will be reused. Closing the results window does not stop preparation;
+reopen it with Batch queue / results. Anomaly inference is still started separately.
+
+Each case keeps its own existing/new case folder and CT-specific mask names. Batch
+status and errors are saved after every case to:
+
+`Interface_Results/batches/<timestamp>_<unique-id>/batch_report.json`
+
+`Interface_Results/batches/<timestamp>_<unique-id>/batch_report.csv`
+
+Reports include source paths, IRM IDs when present, status, case folders and error
+messages. JSON also includes preparation settings and output metadata. Statuses are
+pending, running, completed, reused, failed, cancelled and not_started. Batch reports
+contain metadata only; CT image arrays are not accumulated in the queue. If every
+case fails or is stopped before completion, the previously displayed case remains.
+
+Batch verification: tested real preprocessing and file saving with a simulated
+TotalSegmentator executable, sequential execution, failure continuation, per-case
+JSON/CSV records, cancellation within/between cases and through the actual Cancel
+button, cached reuse without an executable, duplicate/colliding filenames, queue
+editing, real Qt worker/viewer routing, direct loading of another completed case,
+all-failed preservation of the current viewer, 1024×720 layout and single-case
+compatibility. The queue test substitutes preview rendering to run headlessly;
+the existing native rendering implementation is unchanged.
+
+## Reuse or overwrite preparation results
+
+Mask files now include the original CT filename (without `.nii`/`.nii.gz`), for example:
+
+- `heart_myocardium_IRM_14-1215_OVERVIEW_1_5_B31S.nii.gz`
+- `heart_myocardium_prepared_IRM_14-1215_OVERVIEW_1_5_B31S.nii.gz`
+- `aorta_prepared_IRM_14-1215_OVERVIEW_1_5_B31S.nii.gz`
+- `pericardial_effusion_prepared_IRM_14-1215_OVERVIEW_1_5_B31S.nii.gz`
+
+The `prepared` marker distinguishes cropped-grid masks from original-resolution
+masks even when copied out of their folders. Existing prepared pericardium filenames
+already include the CT name and crop/spacing information and keep that format.
+On the next preparation, old generic or scan-first mask names inside the verified
+case folder are renamed to the new convention without rerunning segmentation or
+rewriting their pixel data. `run.json` is updated to the current paths. Files already
+open in saved scenes remain embedded and usable; external scripts referencing the
+old filenames should use the updated paths. Duplicate legacy files are left intact
+if the new destination filename already exists.
+
+Mask-validation crash fix: foreground checks now retain the owning SimpleITK image
+while NumPy reads its buffer. This fixes the segmentation fault that occurred after
+saving large TotalSegmentator predictions, in both trunk/pericardium and heart-part
+tasks, and in the equivalent cached-mask check. The old expression was reproduced
+crashing in an isolated process with a synthetic 512×512×256 mask. Regression tests
+exercise large nonempty/empty masks, fresh and cached background preparation,
+cavity-only mask saving/recovery, seven heart-part outputs and recoverable empty-mask
+errors. Segmentation itself is simulated; validation, NIfTI saving, resampling and
+Qt worker loading use the real application code.
+
+In Prepare Mask, **Existing outputs** offers two modes:
+
+- **Skip existing outputs** (default): reuse completed preparation and segmentation
+  steps. For example, if the CT and pericardium already exist and you now select
+  heart parts, only the missing heart segmentation runs. Existing selected effusion
+  and heart masks are also reused. This mode is the default each time the dialog opens.
+- **Overwrite existing outputs**: rerun pericardium segmentation and CT preparation,
+  plus the optional effusion/heart tasks you select, replacing their outputs in the
+  same case folder. Unselected optional tasks are not rerun. The original input CT
+  is never replaced.
+
+New cases use `Save results under/<original CT filename without .nii.gz>/`. If no
+such folder exists, the application looks for its older timestamped run folders
+with a matching source CT in `run.json` and reuses the newest matching folder in
+place. You can also select an existing run folder itself as the results directory.
+Older records whose absolute output paths are stale after moving the folder are
+resolved using the files in the current case folder.
+
+Reuse validates readable image data, binary labels and physical grids. The base
+crop is checked against the input CT, normalization and available pericardium.
+Existing prepared CT/pericardium files can be reused even if the original-resolution
+pericardium is no longer present. Source CT contents are recorded by SHA256 to
+prevent mixing a different scan into a case with the same name. If this identity
+check fails, choose a different results directory.
+
+Missing/corrupt/outdated prepared files are rebuilt from existing native masks
+without rerunning TotalSegmentator. If one native heart-part mask is missing, the
+heart task runs again but its other valid native masks are kept in Skip mode.
+Derived masks are checked against their current native masks and CT grid before
+reuse; they are realigned when needed. A wholly cached run does not need a working
+TotalSegmentator executable. Existing files that are reused keep their contents
+and modification times.
+
+The log identifies reused steps with `SKIP:` and records generated/aligned outputs.
+`run.json` records the current policy and per-step actions; earlier reports are kept
+in `history/`. Segmentation runs in a temporary task folder and only validated
+successful predictions replace existing masks. Failure/cancellation leaves the
+previous complete prediction for that task intact and retains completed earlier
+steps. Retry in Skip mode to resume. Only one preparation process can modify a case
+folder at a time.
+
+## Prepare and inspect heart parts
+
+1. Open **Prepare Mask** and select an original CT NIfTI in HU as usual.
+2. **Prepare for anomaly detection · heart masks required** is checked by default,
+   and **Segment heart parts · high resolution** is checked and locked on. This runs TotalSegmentator's
+   `heartchambers_highres` task in the selected TotalSegmentator environment. The
+   requirement resets to enabled whenever the preparation dialog opens, including
+   after upgrading from an older version that remembered heart segmentation as off.
+   For preparation/visualization only, turn off **Prepare for anomaly detection**;
+   heart segmentation then becomes deselectable. Turning anomaly preparation back
+   on automatically selects and locks it again. This prepares the required masks;
+   it does not automatically start anomaly inference. Effusion extraction remains independent.
+3. This task needs a TotalSegmentator license configured in that environment.
+   Free academic licenses are available at https://backend.totalsegmentator.com/license-academic/.
+   Follow the license setup instructions provided by TotalSegmentator. Model weights
+   may download on first use. A missing license/task or failed prediction appears
+   in the processing log; completed CT/pericardium files remain in the run folder.
+4. On success, colored masks load automatically. Expand **Heart parts & effusion**
+   in the 2D or 3D settings. Each checkbox has a color swatch and toggles one part:
+   myocardium, left/right atria, left/right ventricles, aorta and pulmonary artery.
+   Hover a part to see its volume on the currently loaded CT grid. Empty labels
+   are identified in the tooltip.
+5. **2D:** use Show colored overlays and Overlay opacity. The masks follow slice
+   navigation, physical spacing and zoom/pan. They remain visible if Show CT image
+   is disabled, allowing inspection of the parts alone. Heatmaps have their own
+   visibility and draw above the anatomy overlays.
+6. **3D:** select 3D volume and click **Build / refresh 3D**. Show heart-part surfaces
+   and Parts opacity work independently of CT and pericardium visibility/opacity.
+   Use Hide all then select individual parts to inspect inner chambers. The existing
+   clipping plane cuts all heart-part surfaces. Toggling parts and opacity updates
+   immediately without resetting the camera. Renderer/focus changes still use Build.
+
+Individual part selection is shared across 2D and 3D; overall visibility and opacity
+are separate. The colored parts do not replace the pericardium mask used for CT
+preparation, anomaly inference, or error exclusion. The 3D crop limits surfaces to
+the same preview region as the CT. Disable Crop near mask and rebuild to inspect
+vessel sections elsewhere within the loaded CT crop.
+
+For already segmented cases, load the corresponding CT, expand Heart parts & effusion,
+and choose **Import heart masks folder…**. Select the directory directly containing
+named binary files such as `myocardium.nii.gz`, `atrium_left.nii.gz`, etc. `.nii` also
+works. Model versions that save `heart_myocardium.nii.gz`, `heart_atrium_left.nii.gz`,
+`heart_ventricle_left.nii.gz`, `heart_atrium_right.nii.gz` and
+`heart_ventricle_right.nii.gz` are supported too. Aorta and pulmonary artery keep
+their usual names. Either naming format (or a mixture) works in preparation,
+cached native outputs and folder imports. New outputs use the scan-suffixed names
+above. If an imported folder contains several scans, the interface asks which CT
+name to load and only uses masks for that name. It never fills in missing parts from
+another named scan or from ambiguous generic files in that shared folder. A subset
+of the named parts can be imported. Files are physically aligned
+using nearest-neighbor resampling; mismatched/nonbinary files are rejected. This
+does not register different scans. Import replaces the currently loaded anatomy
+layer set. The regular Import mask action remains for the binary pericardium.
+
+Each preparation run additionally saves:
+
+- `heartchambers_segmentation/heart_<part>_<scan>.nii.gz`: original-resolution myocardium/chamber masks; vessels use `aorta_<scan>.nii.gz` and `pulmonary_artery_<scan>.nii.gz`.
+- `prepared/<scan>/heartchambers_highres/heart_<part>_prepared_<scan>.nii.gz`: seven separate binary masks (vessel names have no `heart_` prefix)
+  on the exact 208³, 1 mm prepared CT grid, retaining its native direction and origin.
+- `heartchambers_segmentation.log`: the additional task log.
+- `run.json`: task command, individual output paths, voxel counts and volumes.
+
+Masks are neither dilated nor intersected with the pericardium. Vessel portions
+outside the prepared CT crop remain available in the original-resolution masks.
+The standard CT normalization, mask buffering and pericardium outputs are unchanged.
+All-empty/missing/invalid heart results fail explicitly; no geometry repair or
+substitution with another task is attempted.
+
+Scenes embed the loaded anatomy arrays, colors (fixed per part), part selection,
+2D/3D visibility and opacity, and open/closed anatomy sections. They can be reopened
+without the original segmentation folders. Existing scenes without anatomy still
+load. Native heart masks are also embedded for the new model's inference.
+This update does not retrain models.
 
 Launch as before:
 
@@ -36,23 +231,35 @@ The scene contains medical image data and may be similar in size to the loaded v
 
 ## Generate maps with your frozen models
 
-1. Use Prepare Mask as before. After the normalized CT and pericardium mask load, click Run anomaly detection below the preparation result. For an already prepared case, open its normalized CT and matching mask, then expand Anomaly detection in the 2D sidebar.
+1. Use Prepare Mask with the default required heart parts. After the normalized CT, pericardium and seven heart masks load, click Run anomaly detection below the preparation result. For an existing case, open its normalized CT, import its pericardium with Import mask, then use Heart parts & effusion → Import heart masks folder… to select `prepared/<scan>/heartchambers_highres/` (or the folder of masks prepared by script 3b/3c). Expand Anomaly detection in the 2D sidebar.
 2. Select Training Python from your existing training environment, normally `/home/fabianst/.venv/bin/python` or your project `.venv/bin/python`. Keep using `.venv-interface` for the viewer itself.
-3. Select the frozen autoencoder checkpoint and matching diffusion `best.pt`. The default diffusion location is `data/diffusion_training/combined_ldm_v1/best.pt`.
-4. Select the original latent export folder, normally `data/diffusion_inputs/combined_ldm_v1/latents`. It must contain `latent_manifest.json` and `latent_scaling.json`. The autoencoder path can be filled from the manifest if its field is empty. The original metadata are required to verify the exact model pair and scaling; no latent arrays are read for patient inference.
-5. Choose Save results under. Inference settings defaults to noise timestep 250 and seeds 42, 123, 456; expand that section to use the same timestep/seeds as your validation experiment. These are reproducible starting settings, not an established optimal detection setting. Click Generate anomaly maps. Paths and inference settings are remembered.
+3. Select the matching frozen autoencoder and NEW diffusion checkpoint. The default is `data/diffusion_training/combined_mask_conditioned_v1/best.pt` (epoch 160 in the completed run; the epoch is read from the checkpoint, not hard-coded). Old unconditioned checkpoints are rejected. Model and export selections use new saved settings so the previous model is not silently reused.
+4. Select `data/diffusion_inputs/combined_mask_conditioned_v1` as the Conditioned export folder. It must contain the unchanged `conditioned_manifest.json` and `latent_scaling.json`. The frozen AE path is filled from `checkpoint_relative` if its field is empty; an explicitly relocated AE is accepted only when its checksum matches. These metadata verify the exact model pair and scaling; patient inference does not require the training NPZ arrays or original training scans.
+5. Run anomaly detection first shows this CT's previous runs, including timestep, seeds, model epoch/checksum, date and status. Choose View selected run to load saved maps without CUDA, model files or a complete mask set. Choose New run… to select models and a different timestep. Inference settings defaults to timestep 250 and seeds 42, 123, 456; expand that section to change them. The timestep remains limited to the trained range 1–999. Each new run is separate; an existing result is never silently overwritten or reused just because its timestep matches.
 
-The button is enabled only for a nonconstant normalized 208³ CT at 1 mm with a loaded binary mask. Raw HU scans must be prepared first. The original native prepared CT and mask are retained separately from the LPS display copy. Inference uses the native voxel ordering, spacing, origin and direction, never a screen-oriented or oblique display reformat.
+The run/history button is available for a nonconstant normalized 208³ CT at 1 mm. Generating a NEW run additionally requires the pericardium and all seven nonempty binary heart masks on the exact native CT grid. The status identifies missing, empty or misaligned parts. Without these inputs, the history dialog still allows viewing saved results and disables New run. Import prepared masks rather than original-resolution segmentations. Geometry checks cannot establish patient identity: always use masks from the same CT.
+
+The native prepared CT and heart masks are retained separately from the LPS display copy. Inference never uses a screen-oriented or oblique display reformat. Scene saves now also embed native heart masks; reopening a new scene preserves them for inference without the original mask folders. Older scenes containing only display masks support inference if their display and native grids are identical; otherwise reimport the prepared heart masks.
+
+Mask conditioning matches scripts 7d/8b and the new 9b/10: mean occupancy of each 4³ block produces seven 52³ channels, with the same float16-to-float32 round trip. Channel order is myocardium, left atrium, left ventricle, right atrium, right ventricle, aorta, pulmonary artery. These seven unchanged channels concatenate with the four noisy CT latent channels at every denoising step (11 inputs, four predicted-noise outputs). Masks are not intersected with the pericardium. Part visibility, opacity, CT windows and 3D clipping affect visualization only. Pericardial effusion is displayed independently and is not fed to this model.
 
 The background process performs the same inference operations as `10_evaluate_pathological_cases.py`: load the frozen AE and saved diffusion inference weights (EMA when saved that way), verify AE SHA256, architecture, export signature, latent shape and scale; encode the AE posterior mean; multiply the raw latent by the saved scale exactly once; add seeded noise; run every DDIM step from the selected timestep down to zero using the saved 1000-step scheduler and eta 0; divide by the scale exactly once before AE decoding. Both models use eval/inference mode with gradients disabled. No training or checkpoint changes occur. Recognized IRM IDs use the same per-patient seed hash as script 10; unnamed scans use a stable image-content ID.
+
+The completion panel and log confirm the checkpoint epoch and seven-mask conditioning.
+
+The Reconstruction comparison tab displays the run's noise timestep, seeds and diffusion epoch above the linked slices. This information follows the selected run and survives scene saving/loading. Selecting the AE baseline explicitly identifies it as having no diffusion steps, with its parent run's timestep. A manually imported reconstruction without run metadata shows “timestep unknown” rather than retaining an earlier run's value.
 
 On completion, the diffusion mean reconstruction becomes available in Reconstruction comparison, and the full mean absolute error map overlays the original CT. This score is the average of individual seeds' absolute residuals, rather than the absolute residual of the averaged reconstruction. In 3D, the existing mask-exclusion toggle can filter the full map. Generated maps in the Anomaly detection section switches between full diffusion error, pericardium-only diffusion error, AE baseline error and pericardium seed variability, with the corresponding reconstruction loaded for comparison. Seed variability is descriptive, not calibrated uncertainty.
 
 Progress follows actual reverse steps. Cancel stops the separate inference process and retains partial files; failures preserve the currently displayed scan and overlays. Open results opens the current inference folder. You can rerun with different settings; every run has a new timestamp/unique ID.
 
-Default anomaly results location:
+For a case prepared by the interface, all new anomaly inputs, maps, reports and logs are saved inside that case:
 
-`Interface_Results/anomaly/<timestamp>_<unique-id>/`
+`Interface_Results/<CT-case-folder>/anomaly/t0700_<timestamp>_<unique-id>/`
+
+Opening an existing prepared CT in that case also finds the same location. Loose CT files without an interface case folder use `<CT-file-directory>/anomaly/<CT-file-stem>/t0700_<timestamp>_<unique-id>/`. The destination is displayed in both dialogs and is fixed to the loaded case. Scenes retain their case location; when original paths are unavailable, new runs use a scan-named folder under Interface_Results.
+
+Previous runs in the former global `Interface_Results/anomaly/` directory (or the remembered older output directory) are also discovered, without moving or deleting them. Discovery matches native CT voxel contents and physical geometry, rather than only patient ID or filename. Failed/incomplete runs and runs with missing outputs cannot be opened. The selected saved run is checked again when loaded. Moving an entire run/case folder is supported even when reports retain old absolute output paths. Readable output files are always resolved inside that run's own outputs folder.
 
 - `inputs/`: snapshots of the native prepared CT and its mask.
 - `outputs/mean_reconstruction.nii.gz`: average diffusion reconstruction.
@@ -60,9 +267,38 @@ Default anomaly results location:
 - `outputs/mean_absolute_error_pericardium.nii.gz`: the same score restricted to the full pericardium, including its boundary.
 - `outputs/autoencoder_only_reconstruction.nii.gz`, `autoencoder_only_error.nii.gz`, `autoencoder_only_error_pericardium.nii.gz`: AE-only comparison.
 - `outputs/seed_variability_std_pericardium.nii.gz`: population standard deviation across seed reconstructions inside the mask.
-- `outputs/run_report.json`, `run.json`, `inference.log`: model hashes, settings, native geometry, source hashes, status, metrics, generated paths and processing log.
+- `inputs/`: exact native prepared CT, pericardium and all seven conditioning masks.
+- `outputs/run_report.json`, `run.json`, `inference.log`: model epoch/hashes, conditioning method and channel order, pooled-condition hash, input-mask hashes, settings, native geometry, status, metrics, generated paths and processing log.
 
 These are exploratory reconstruction-error maps, not disease probabilities or automatic diagnoses. No validation-reference threshold is silently applied. The viewer allows inspection of known training/validation/test cases and records recognized split membership; an interactive viewer run is not a held-out detection evaluation. Existing cohort evaluation scripts and source scans are unchanged.
+
+## Holographic heart waiting screen
+
+Starting a NEW anomaly run opens a turntable preview of the loaded scan's seven
+heart masks. Each part keeps its anatomy color. A cyan scan plane sweeps through
+the slowly rotating, translucent surfaces. This shows the input segmentation;
+it is not a live reconstruction or a changing anomaly map.
+
+The side summary shows the requested noise timestep, seeds, seven-mask count and
+the checkpoint epoch once the backend confirms it. Metric cards display the actual
+reverse timestep, current seed and elapsed wall-clock time. Seed chips distinguish
+queued, denoising, decoding and completed reconstructions. The pipeline indicator
+follows input checks, encoding, denoising and saving. Denoising percentage counts
+real reverse iterations across all seeds; decoding/saving can still be running
+after it reaches 100%. Neither rotation nor the scan effect advances progress.
+
+Hide animation stops drawing the heart while inference and live counters continue;
+Show animation resumes it. Show log, Open results and Cancel remain available in
+the pinned processing bar. Completion loads the results as usual. Failure and
+cancellation restore the existing viewer. Reopening an already saved run does not
+start the animation. Timers and meshes are released when the run ends.
+
+Preview surfaces are built in a background CPU worker, at bounded resolution and
+roughly 300 triangles per part. Qt paints the turntable without a second OpenGL
+render window or GPU volume renderer, leaving GPU memory to diffusion. The
+original masks/CT and inference channels are never modified. The preview uses
+the existing VTK installation for surface extraction; if unavailable or if preview
+building fails, a text placeholder appears and inference continues normally.
 
 ## CT + reconstruction error
 
@@ -101,13 +337,14 @@ Choosing a card opens its selection flow and leads to the workspace. Cancelling 
 In Prepare Mask, enable **Also extract pericardial effusion** to run the additional
 TotalSegmentator `pleural_pericard_effusion` task on the original HU scan. Its model
 may download on first use. The checkbox is remembered for later preparations.
-This saves a separate binary `pericardial_effusion` label; the pericardium mask
-continues to control CT preparation and anomaly inference.
+This saves a separate binary `pericardial_effusion` label. The pericardium controls
+CT preparation and error scoring; the seven heart-part masks condition diffusion.
+Effusion is not an extra conditioning channel in the current trained model.
 
 Two extra files appear in the same run folder:
 
-- `<scan>_pericardial_effusion.nii.gz`: original-resolution prediction, retaining its full field of view.
-- `prepared/<scan>/<scan>_pericardial_effusion_prepared.nii.gz`: nearest-neighbor copy on the exact prepared CT grid (208³ at 1 mm), without dilation or intersection with the pericardium mask. Predictions outside this crop remain in the original-resolution file.
+- `pericardial_effusion_<scan>.nii.gz`: original-resolution prediction, retaining its full field of view.
+- `prepared/<scan>/pericardial_effusion_prepared_<scan>.nii.gz`: nearest-neighbor copy on the exact prepared CT grid (208³ at 1 mm), without dilation or intersection with the pericardium mask. Predictions outside this crop remain in the original-resolution file.
 
 The result panel reports voxel counts and the prepared mask path. Empty predictions
 are saved and explicitly reported as “no effusion voxels predicted”. Additional
@@ -120,9 +357,10 @@ The preparation dialog's Save results under field controls the destination. Its 
 
 ~/Documents/Semesterarbeit_DiffusionModelling/Interface_Results
 
-Each run creates a fresh directory named <scan>_<timestamp>_<unique-id>. Inside it:
+Each case uses a directory named <scan>, or reuses its existing timestamped run
+directory as described above. Inside it:
 
-- <scan>_pericardium.nii.gz: full-size binary pericardium mask.
+- pericardium_<scan>.nii.gz: full-size binary pericardium mask.
 - prepared/<scan>/CT_<scan>_cardiac_208x208x208_1p0mm_HU.nii.gz: CT crop in HU.
 - prepared/<scan>/CT_<scan>_cardiac_208x208x208_1p0mm_masked_normalized.nii.gz: model input.
 - prepared/<scan>/pericardium_<scan>_cardiac_208x208x208_1p0mm.nii.gz: matching cropped mask.
@@ -193,6 +431,16 @@ Navigation/preview verification: Home/resume preserves the scan, mask, slice and
 
 Effusion verification: exercised both segmentation commands with a simulated executable and real preprocessing/saving. Checked exact prepared-grid alignment with native direction/origin/spacing, binary nearest-neighbor resampling without dilation or pericardium intersection, unchanged standard preparation outputs, empty predictions, failure/cancellation retention, remembered checkbox and result paths. The actual TotalSegmentator effusion model still needs a run on the workstation.
 
+Heart-parts verification: exercised the optional task alone and together with effusion using a simulated TotalSegmentator executable and real image preprocessing/saving. Checked all seven physical grids, orientation conversion in the background loader, binary labels without pericardium filtering, unchanged standard CT outputs, missing/license/invalid/all-empty failures, cancellation and option persistence. Tested real VTK surface generation and clipping, independent CT/error/part controls, 2D overlay/navigation alignment, physical folder imports, new-CT clearing, compact layout, and self-contained scene roundtrip including camera/part styles and older-scene loading. Headless QA replaces only the native Qt render-window embedding; the VTK scene itself is real. Actual high-resolution GPU segmentation requires a workstation run with the configured license.
+
+Reuse verification: tested adding heart/effusion tasks to an existing base case,
+fully cached runs without a segmentation executable, unchanged contents and
+modification times for reused files, missing/corrupt native and aligned masks,
+partial CT output repair, legacy timestamped folder reuse, explicit overwrite,
+failed-task preservation/resume, source identity mismatch, concurrent-case locking,
+prepared-only reuse, and the Skip/Overwrite dialog layout with real preprocessing
+and a simulated segmentation executable.
+
 Reconstruction-error update verification: tested the supplied 208³ normalized CT, error and reconstruction with their physical orientations; all slice planes, linked comparison, signed/zero/non-finite/non-overlapping maps, threshold/opacity controls, ROI, removal and new-case reset. Combined-volume scenes rendered offscreen with both GPU and CPU VTK mappers, including CT-only/error-only views, clipped heatmap slices and mask cropping. Native Qt/VTK desktop embedding still requires the workstation display.
 
 Frozen-inference integration verification: real background process execution with synthetic output fixtures, native-vs-display orientation, exact original input preservation, settings persistence, map/reconstruction loading and switching, failure recovery and cancellation. Numerical tests used real CPU tensors with lightweight model/scheduler test doubles to check single scaling/unscaling, full reverse-chain execution, seed-averaged MAE, population standard deviation and output geometry. Checkpoint provenance mismatches were rejected in fixtures. The user's trained checkpoints and CUDA GPU are not available in the test environment; real trained-model inference must be verified on the workstation.
@@ -200,3 +448,31 @@ Frozen-inference integration verification: real background process execution wit
 Slice-navigation update verification: real Qt mouse events in axial/coronal/sagittal panels, right-drag pointer-centred zoom, middle-drag pan, preserved transforms across slice/style changes, aligned CT/mask/error layers, heatmap-only visibility and reset. Checked physical positions against SimpleITK voxel-centre transforms, including a flipped source direction and anisotropic spacing. Confirmed independent 2D/3D/comparison sidebar offsets, collapsed-page return, rapid switches and Home/resume. Frozen-inference GUI integration and scroll-safe controls remained functional.
 
 Scene verification: background save/load round-trips preserve exact native and display voxels, geometry, mask/error/reconstruction, heatmap/CT controls, slice transforms, all panel states and offsets, and 3D camera/clipping. Tested deletion of original generated files, re-saving/reopening an already-loaded scene, CT-only scenes, corrupt/unsafe scene rejection without replacing the case, and atomic-write failure preserving an existing scene. Imaging/model preprocessing remains unchanged.
+
+Mask-conditioned inference update: checked 4³ occupancy pooling against independent
+torch average pooling, exact channel order and preserved vessel occupancy outside
+the pericardium. Numerical inference with real CPU tensors, MONAI DDIM and small
+model doubles matches an independent reference chain, including scaling, seeds,
+MAE/std and native output geometry. Tested old/wrong checkpoint, AE checksum,
+scale/signature/order mismatches, missing/empty/nonbinary/misaligned masks, native
+preparation/folder imports, overlay independence, new-case reset, scene roundtrip
+and old-scene fallback, model-setting migration, worker dispatch of seven exact
+native masks, map switching, real subprocess progress and cancellation. Existing
+batch-preparation regression passed. Trained checkpoint/CUDA execution still needs
+a run in the existing workstation training environment.
+
+Case-run history verification: checked case/loose CT destinations, exact CT identity
+and grid matching (including same-patient different scans), old global runs,
+failed/incomplete/missing outputs, read-only saved-run viewing without model files,
+history View/New actions, background discovery/loading, all map choices, timestep
+and AE baseline labels, moved run folders, portable scene metadata, new-case
+reset and unchanged source CT. Existing conditioned-inference numerical/GUI checks
+remain in place; trained checkpoint/CUDA execution is still workstation-only.
+
+Holographic waiting-screen verification: real CPU extraction and Qt raster drawing
+of seven synthetic masks, physical-coordinate projection, turntable/scan motion,
+structured backend phase/seed/timestep/epoch events, real-step percentage and
+elapsed timer, normal/1024×720 layout, Hide/Show, completion/failure/cancellation,
+nonfatal preview failure, cached-result bypass, cleanup and unchanged model inputs.
+Model execution in this lifecycle test is simulated; conditioned inference's
+independent CPU DDIM numerical comparison passed with the new progress events.

@@ -4,8 +4,13 @@
 Run from Semesterarbeit_DiffusionModelling with the existing training environment:
   python -u Scripts/10_evaluate_pathological_cases.py --check-inputs
   python -u Scripts/10_evaluate_pathological_cases.py
-Optional reference maps from 9a (all 19 validation cases):
-  --validation-dir data/anomaly_development/combined_ldm_v1_all_validation
+Uses the NEW mask-conditioned best.pt (epoch 160 for your completed run).
+Each external case needs the seven prepared-grid heart masks from script 3b
+or the viewer, beside the CT or in a heart_masks/ subfolder.
+Viewer names such as heart_myocardium_prepared_IRM_17-0555_OVERVIEW_1_5_B31S.nii.gz
+are supported alongside the original script-3b filenames.
+Optional reference maps from 9b (all 19 validation cases):
+  --validation-dir data/anomaly_development/mask_conditioned_validation
 Optional lesion annotations: put lesion_mask.nii.gz in each prepared case folder,
 or use --lesion-dir containing IRM_17-0601.nii.gz etc. Annotations must be binary
 and already on the prepared CT grid; do not draw them from the error maps.
@@ -19,7 +24,9 @@ Residuals and optional reference exceedances are exploratory anomaly scores,
 not disease probabilities. Lesion masks enable localisation measurements.
 
 Dependencies: the existing numpy, SimpleITK, torch CUDA, monai-generative, tqdm.
-This script is standalone; it does not import script 9a or change any inputs.
+Keep mask_conditioning_common.py from scripts 7d/8b beside this script.
+It does not import 9b or change any source CT/masks. No training is performed.
+The seven mask channels stay clean and unscaled at every denoising step.
 """
 import argparse
 import csv
@@ -30,9 +37,10 @@ import re
 import sys
 import time
 from pathlib import Path
+from mask_conditioning_common import read_prepared, STRUCTURES, MASK_SUFFIX, pool_masks
 
 PROJECT = Path('/home/fabianst/Documents/Semesterarbeit_DiffusionModelling')
-EXPERIMENT = 'combined_ldm_v1'
+EXPERIMENT = 'combined_mask_conditioned_v1'
 # Keep these inference settings comparable with the completed validation run.
 NOISE_LEVELS = [50, 150, 250]
 SEEDS = [42, 123, 456]
@@ -72,12 +80,12 @@ def write_csv(path, rows):
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--input-dir', type=Path, default=PROJECT / 'Pathological_Prepared')
-    parser.add_argument('--latent-dir', type=Path, default=PROJECT / 'data/diffusion_inputs' / EXPERIMENT / 'latents')
+    parser.add_argument('--latent-dir', type=Path, default=PROJECT / 'data/diffusion_inputs' / EXPERIMENT)
     parser.add_argument('--run-dir', type=Path, default=PROJECT / 'data/diffusion_training' / EXPERIMENT)
     parser.add_argument('--output-dir', type=Path, default=PROJECT / 'data/anomaly_evaluation' / f'{EXPERIMENT}_pathological')
     parser.add_argument('--diffusion-checkpoint', type=Path, help='Default: run-dir/best.pt (saved inference/EMA weights).')
     parser.add_argument('--autoencoder', type=Path, help='Override location only; frozen checkpoint hash must match.')
-    parser.add_argument('--validation-dir', type=Path, help='Optional COMPLETE all-19-case output from script 9a for reference thresholds.')
+    parser.add_argument('--validation-dir', type=Path, help='Optional COMPLETE all-19-case output from NEW script 9b for reference thresholds; do not use the old model reference.')
     parser.add_argument('--lesion-dir', type=Path, help='Optional prepared-grid binary lesion masks named PATIENT.nii.gz.')
     parser.add_argument('--patient', action='append', help='Only this patient; repeat for several. Default: every case folder.')
     parser.add_argument('--noise-levels', type=int, nargs='+', default=NOISE_LEVELS)
@@ -150,7 +158,22 @@ def discover(args):
             lesions += [p for p in (args.lesion_dir / f'{patient}.nii.gz', args.lesion_dir / f'{patient}.nii') if p.is_file()]
         if len(lesions) > 1:
             raise ValueError(f'{patient}: multiple lesion masks; choose one annotation source.')
-        records.append(dict(patient=patient, ct=ct.resolve(), mask=mask.resolve(), lesion=lesions[0].resolve() if lesions else None))
+        heart_masks = []
+        # Match the scan suffix exactly so another patient's mask cannot be selected.
+        scan_stem = re.sub(r'\.nii(?:\.gz)?$', '', ct.name, flags=re.I)
+        scan_stem = re.sub(r'^CT_', '', scan_stem, flags=re.I)
+        scan_stem = re.sub(r'_cardiac_208x208x208_1p0mm_masked_normalized$', '',
+                           scan_stem, flags=re.I)
+        for structure in STRUCTURES:
+            names = {structure + MASK_SUFFIX, (structure + MASK_SUFFIX)[:-3],
+                     structure + '.nii.gz', structure + '.nii'}
+            names.update(f'{structure}_prepared_{scan_stem}{ext}'
+                         for ext in ('.nii.gz', '.nii'))
+            candidates = [base / name for base in (folder, folder / 'heart_masks')
+                          for name in sorted(names) if (base / name).is_file()]
+            heart_masks.append(unique_file(candidates, structure + ' mask on the prepared CT grid', folder).resolve())
+        records.append(dict(patient=patient, ct=ct.resolve(), mask=mask.resolve(),
+                            heart_masks=heart_masks, lesion=lesions[0].resolve() if lesions else None))
     ids = [r['patient'] for r in records]
     if not ids or len(set(ids)) != len(ids):
         raise ValueError('No prepared cases found, or duplicate patient IDs.')
@@ -185,7 +208,9 @@ def inspect_case(record):
         warnings.append('Pericardium touches crop edge: inspect for truncated anatomy before interpreting scores.')
     if lesion is not None and (lesion & ~fg).any():
         warnings.append(f'{100 * (lesion & ~fg).sum() / lesion.sum():.2f}% of lesion annotation lies outside the scoring mask. Masked-out pathology cannot be evaluated there.')
-    return ct, x.astype(np.float32), fg, core, lesion, warnings
+    heart_images = [read_volume(path, ct, binary=True)[0] for path in record['heart_masks']]
+    condition = pool_masks(heart_images).astype(np.float32)
+    return ct, x.astype(np.float32), fg, core, condition, lesion, warnings
 
 
 def localisation_metrics(scores, labels):
@@ -231,38 +256,41 @@ def score_measures(error, squared_error, fg, core, lesion=None, threshold=None):
 
 
 def reference_thresholds(args, manifest, model_info):
-    """Approximate voxel percentile from equal-size samples of all validation patients.
-
-    This is a descriptive validation reference, NOT a case-level specificity or
-    a calibrated disease decision. The mixed healthy/semi-healthy cohort is kept.
-    """
+    """Same descriptive percentile as before, now from the NEW 9b results."""
     import numpy as np
     if not args.validation_dir:
         return {}, None
     root = args.validation_dir.expanduser().resolve()
     report = json.loads((root / 'run_report.json').read_text())
-    for key in ('diffusion_sha256', 'autoencoder_sha256'):
-        if report[key] != model_info[key]:
-            raise ValueError(f'Validation reference uses a different {key}.')
+    reference_hash = report.get('checkpoint_sha256', report.get('diffusion_sha256'))
+    if (reference_hash != model_info['diffusion_sha256']
+            or report.get('autoencoder_sha256') != model_info['autoencoder_sha256']):
+        raise ValueError('Validation reference uses different models. Supply the NEW 9b output directory.')
     if (report.get('status') != 'complete' or report.get('test_patients_evaluated') is not False
             or report.get('sampling_grid_steps') != 1000 or report.get('ddim_eta') != 0
-            or report.get('mask_core_erosion_mm') != 2
+            or report.get('mask_core_erosion_mm', 2) != 2
             or set(report['seeds']) != set(args.seeds)
             or not set(args.noise_levels).issubset(report['noise_levels'])
             or not math.isclose(report['scale_factor'], model_info['scale_factor'], rel_tol=1e-7)):
         raise ValueError('Validation reference is incomplete or uses different inference settings.')
-    expected = {r['patient']: r['ct'] for r in manifest['splits']['validation']}
+    expected = {r['patient']: r for r in manifest['splits']['validation']}
+    completed = report['completed_cases']
+    if len(completed) != len(set(completed)) or set(completed) != set(expected):
+        raise ValueError('Supply the completed NEW 9b evaluation of ALL validation patients, not the one-case preview.')
     seen, samples = set(), {key: [] for key in ['autoencoder'] + [f'noise_{t:04d}' for t in args.noise_levels]}
-    for relative in report['completed_cases']:
-        folder = (root / relative).resolve()
-        if root not in folder.parents:
-            raise ValueError('Unsafe validation case path.')
-        info = json.loads((folder / 'case.json').read_text())
-        patient = info['patient']
-        if patient in seen or patient not in expected or info['ct'] != expected[patient]:
-            raise ValueError('Validation patient identity mismatch.')
-        seen.add(patient)
+    for patient in completed:
+        r = expected[patient]
+        key = hashlib.sha256(r['ct'].encode()).hexdigest()[:8]
+        folder = root / f'{patient}_{key}'
         image, mask = read_volume(folder / 'pericardium.nii.gz', binary=True)
+        # 9b saves no case.json: verify its copied original CT and mask against
+        # the actual original validation source rather than guessing a folder.
+        source_ct, source_values = read_volume(Path(manifest['data_root']) / r['ct'])
+        _, copied_values = read_volume(folder / 'original_normalized.nii.gz', source_ct)
+        _, source_mask = read_volume(Path(manifest['data_root']) / r['mask'], source_ct, binary=True)
+        if not same_grid(image, source_ct) or not np.array_equal(copied_values, source_values) or not np.array_equal(mask, source_mask):
+            raise ValueError(f'{patient}: validation CT/mask differs from its original source.')
+        seen.add(patient)
         fg = mask > 0
         rng = np.random.default_rng(int(hashlib.sha256(patient.encode()).hexdigest()[:8], 16))
         indices = np.flatnonzero(fg)
@@ -270,18 +298,10 @@ def reference_thresholds(args, manifest, model_info):
         for method in samples:
             path = (folder / 'autoencoder_only_error_pericardium.nii.gz' if method == 'autoencoder'
                     else folder / method / 'mean_absolute_error_pericardium.nii.gz')
-            if method != 'autoencoder':
-                settings = json.loads((folder / method / 'settings.json').read_text())
-                t = int(method.split('_')[1])
-                if (settings['actual_timestep'] != t or settings['reverse_steps'] != t + 1
-                        or set(settings['seeds']) != set(args.seeds)):
-                    raise ValueError('Validation reverse chain differs from full-step external inference.')
             _, scores = read_volume(path, image)
             if scores.min() < 0:
                 raise ValueError('Validation residual maps must be nonnegative.')
             samples[method].append(scores.ravel()[chosen])
-    if seen != set(expected):
-        raise ValueError('Reference must contain ALL original validation patients, exactly once.')
     thresholds = {key: float(np.percentile(np.concatenate(values), args.reference_percentile)) for key, values in samples.items()}
     return thresholds, dict(source=str(root), patients=len(seen), cohort='original healthy + semi-healthy validation split',
                             percentile=args.reference_percentile, samples_per_patient=100_000, seed='patient SHA256',
@@ -295,18 +315,7 @@ def main():
     import SimpleITK as sitk
     records = discover(args)
     root = args.latent_dir.expanduser().resolve()
-    manifest_path, scale_path = root / 'latent_manifest.json', root / 'latent_scaling.json'
-    manifest, scaling = json.loads(manifest_path.read_text()), json.loads(scale_path.read_text())
-    if (manifest.get('status') != 'complete' or manifest.get('encoding') != 'latent_mean'
-            or manifest.get('stored_values') != 'raw_unscaled' or scaling.get('scale_applied_to_saved_arrays') is not False
-            or scaling.get('mean_subtracted') is not False or scaling.get('scope') != 'training_split_only'):
-        raise ValueError('Expected completed raw mean-latent export with training-only scaling.')
-    for key in ('checkpoint_sha256', 'dataset_fingerprint'):
-        if scaling[key] != manifest[key]:
-            raise ValueError('Scaling/export provenance mismatch.')
-    factor = float(scaling['scale_factor'])
-    if not math.isfinite(factor) or factor <= 0 or tuple(manifest['latent_shape_czyx']) != (4, 52, 52, 52):
-        raise ValueError('Unexpected latent shape or scale factor.')
+    manifest, scaling, factor, latent_shape, signature = read_prepared(root)
     reject_overlap(records, manifest['splits'], 'original exported train/validation/test patients')
     for record in records:
         *_, lesion, warnings = inspect_case(record)
@@ -326,12 +335,15 @@ def main():
     ckpt = (args.diffusion_checkpoint or args.run_dir / 'best.pt').expanduser().resolve()
     # Load only your own trusted training checkpoints (they contain optimizer/RNG objects).
     saved = torch.load(ckpt, map_location='cpu', weights_only=False)
-    signature = hashlib.sha256(manifest_path.read_bytes() + scale_path.read_bytes()).hexdigest()
     if (saved['autoencoder_sha256'] != manifest['checkpoint_sha256']
             or saved['core_config']['latent_export_signature'] != signature
             or not math.isclose(saved['scale_factor'], factor, rel_tol=1e-7)
             or tuple(saved['latent_shape']) != tuple(manifest['latent_shape_czyx'])):
         raise ValueError('Diffusion checkpoint, frozen AE export, and scale factor do not match.')
+    if (saved['model_config']['in_channels'] != 11 or saved['model_config']['out_channels'] != 4
+            or saved.get('structures') != list(STRUCTURES)
+            or saved.get('conditioning_method') != 'channel_concatenation'):
+        raise ValueError('Expected the new 11-input, four-output model with the saved seven-mask channel order.')
     reject_overlap(records, saved['splits'], 'diffusion checkpoint patients')
     scheduler_config = saved['scheduler_config']
     if (scheduler_config.get('prediction_type') != 'epsilon' or scheduler_config.get('clip_sample') is not False
@@ -343,7 +355,7 @@ def main():
     ae_saved = torch.load(ae_path, map_location='cpu', weights_only=False)
     reject_overlap(records, ae_saved['splits'], 'autoencoder checkpoint patients')
     # JSON export turns configuration tuples into lists; compare canonical JSON.
-    if json.dumps(ae_saved['model_config'], sort_keys=True) != json.dumps(manifest['model_config'], sort_keys=True):
+    if ('model_config' in manifest and json.dumps(ae_saved['model_config'], sort_keys=True) != json.dumps(manifest['model_config'], sort_keys=True)):
         raise ValueError('Frozen AE configuration mismatch.')
     ae = AutoencoderKL(**ae_saved['model_config']).to('cuda').eval().requires_grad_(False)
     ae.load_state_dict(ae_saved['model_state_dict'], strict=True)
@@ -354,7 +366,8 @@ def main():
                 epoch=saved['training_state']['completed_epochs'], weights=saved.get('weights_for_inference', 'checkpoint_model_state_dict'),
                 autoencoder=str(ae_path), autoencoder_sha256=manifest['checkpoint_sha256'], scale_factor=factor,
                 autoencoder_model_config=ae_saved['model_config'], diffusion_model_config=saved['model_config'],
-                scheduler_config=scheduler_config, amp=use_amp)
+                scheduler_config=scheduler_config, amp=use_amp, structures=list(STRUCTURES),
+                conditioning_method='channel_concatenation')
     del ae_saved, saved
     thresholds, reference = reference_thresholds(args, manifest, info)
     output = args.output_dir.expanduser().resolve()
@@ -383,7 +396,8 @@ def main():
     try:
         with torch.inference_mode():
             for record in records:
-                ct, x, fg, core, lesion, warnings = inspect_case(record)
+                ct, x, fg, core, condition, lesion, warnings = inspect_case(record)
+                condition_tensor = torch.from_numpy(condition)[None].to('cuda')
                 folder = output / record['patient']
                 folder.mkdir()
 
@@ -400,7 +414,7 @@ def main():
                 if lesion is not None:
                     write(lesion, folder / 'lesion_mask.nii.gz', True)
                 tensor = torch.from_numpy(np.ascontiguousarray(x))[None, None].to('cuda')
-                with torch.amp.autocast('cuda', enabled=bool(manifest.get('amp', True))):
+                with torch.amp.autocast('cuda', enabled=bool(manifest.get('configuration', {}).get('amp', use_amp))):
                     raw, _ = ae.encode(tensor)  # deterministic mean; never sample the posterior
                 z = raw.float() * factor
                 if tuple(z.shape[1:]) != tuple(manifest['latent_shape_czyx']) or not torch.isfinite(z).all():
@@ -428,7 +442,9 @@ def main():
                 if 'autoencoder' in thresholds:
                     write((baseline_error > thresholds['autoencoder']) & fg, folder / 'autoencoder_above_validation_reference.nii.gz', True)
                 case = dict(**base, known_finding=KNOWN_FINDINGS.get(record['patient'], 'Unconfirmed: check source case/report.'),
-                            warnings=warnings, source_mask=str(record['mask']), lesion_annotation=str(record['lesion']) if record['lesion'] else None,
+                            warnings=warnings, source_mask=str(record['mask']),
+                            heart_masks={name: dict(path=str(path), sha256=sha(path)) for name,path in zip(STRUCTURES,record['heart_masks'])},
+                            lesion_annotation=str(record['lesion']) if record['lesion'] else None,
                             ct_sha256=sha(record['ct']), mask_sha256=sha(record['mask']),
                             lesion_sha256=sha(record['lesion']) if record['lesion'] else None,
                             lesion_annotation_provided=lesion is not None, baseline_metrics=ae_row,
@@ -453,7 +469,7 @@ def main():
                         for step in tqdm(chain, desc=f'{record["patient"]} t={level} seed={seed}'):
                             timestep = torch.full((1,), step, device='cuda', dtype=torch.long)
                             with torch.amp.autocast('cuda', enabled=use_amp):
-                                prediction = model(current, timesteps=timestep)
+                                prediction = model(torch.cat((current, condition_tensor), dim=1), timesteps=timestep)
                             current, _ = sampler.step(prediction.float(), step, current.float(), eta=0.)
                         decoded = decode(current)
                         error = np.abs(decoded - x)
@@ -489,7 +505,7 @@ def main():
                 write_csv(output / 'case_summary.csv', summaries)
                 report['runtime_minutes'] = (time.monotonic() - started) / 60
                 write_json(output / 'run_report.json', report)
-                del z
+                del z, condition_tensor
     except BaseException as exc:
         report.update(status='interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed',
                       error=f'{type(exc).__name__}: {exc}', runtime_minutes=(time.monotonic() - started) / 60)

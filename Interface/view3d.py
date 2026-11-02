@@ -5,6 +5,9 @@ from PySide6 import QtCore, QtWidgets
 from error_maps import ErrorControls, CMAPS, brighten
 from matplotlib import colormaps
 from ui_theme import CompactSpinBox, SafeComboBox, fold, label, field, percentage, icon, SlimSlider
+from anatomy import AnatomyControls
+from anatomy_data import PARTS
+from PySide6 import QtGui
 
 
 def prepare_preview(array, mask, spacing, origin, crop_to_mask=True, inside_only=True, maximum=256):
@@ -45,9 +48,11 @@ def to_vtk_image(array, spacing, origin):
 
 
 class VolumeView(QtWidgets.QWidget):
-    def __init__(self, parent=None, error_state=None):
+    def __init__(self, parent=None, error_state=None, anatomy_state=None):
         super().__init__(parent)
         self.error_state = error_state
+        self.anatomy_state = anatomy_state
+        self.anatomy_actors, self.anatomy_mappers = {}, {}
         self.error_grid = self.error_cut = self.error_colors = self.error_lut = self.scalar_bar = None
         self.preview_values = self.preview_labels = None
         self.image = self.array = self.mask = None
@@ -110,6 +115,11 @@ class VolumeView(QtWidgets.QWidget):
         group.addWidget(self.show_surface)
         self.surface_opacity,_ = percentage(group,'Surface opacity',20)
         self.surface_opacity.valueChanged.connect(self.update_appearance)
+        self.anatomy_section = fold(controls,'Heart parts & effusion')
+        self.anatomy_controls = AnatomyControls(anatomy_state, '3d') if anatomy_state is not None else None
+        if self.anatomy_controls is not None:
+            self.anatomy_section.body_layout.addWidget(self.anatomy_controls)
+            anatomy_state.changed.connect(self.anatomy_changed)
         self.focus_section = fold(controls,'Focus region & mask')
         group = self.focus_section.body_layout
         self.crop = QtWidgets.QCheckBox('Crop near mask')
@@ -249,6 +259,7 @@ class VolumeView(QtWidgets.QWidget):
         if self.renderer is not None:
             self.renderer.RemoveAllViewProps()
         self.volume = self.surface = self.volume_mapper = self.surface_mapper = None
+        self.anatomy_actors, self.anatomy_mappers = {}, {}
         self.grid = self.mask_grid = None
         self.error_grid = self.error_cut = self.error_colors = self.error_lut = self.scalar_bar = None
         self.preview_values = self.preview_labels = None
@@ -392,6 +403,7 @@ class VolumeView(QtWidgets.QWidget):
             self.plane_outline.GetProperty().LightingOff()
             self.plane_outline.VisibilityOff()
             self.renderer.AddActor(self.plane_outline)
+            self.build_anatomy()
             self.update_appearance()
             self.update_clip()
             self.reset_camera('iso')
@@ -447,6 +459,47 @@ class VolumeView(QtWidgets.QWidget):
         if self.surface is not None:
             self.surface.SetVisibility(self.show_surface.isChecked())
             self.surface.GetProperty().SetOpacity(self.surface_opacity.value()/100)
+        self.render()
+
+    def anatomy_changed(self, reason):
+        if self.grid is None or self.volume is None: return
+        if reason == 'data': self.build_anatomy()
+        self.update_anatomy_style()
+        self.update_clip()
+
+    def build_anatomy(self):
+        if self.renderer is None or self.grid is None: return
+        for actor in self.anatomy_actors.values(): self.renderer.RemoveActor(actor)
+        self.anatomy_actors, self.anatomy_mappers = {}, {}
+        if self.anatomy_state is None: return
+        # Use exactly the built CT crop and stride, independent of pending UI changes.
+        source_spacing = np.asarray(self.image.GetSpacing())
+        start = np.rint((np.asarray(self.grid.GetOrigin()) - self.image.GetOrigin()) / source_spacing).astype(int)[::-1]
+        stride = np.rint(np.asarray(self.grid.GetSpacing()) / source_spacing).astype(int)[::-1]
+        dimensions = self.grid.GetDimensions()[::-1]
+        region = tuple(slice(int(a), int(a+n*s), int(s)) for a,n,s in zip(start,dimensions,stride))
+        for key, array in self.anatomy_state.arrays.items():
+            values = np.ascontiguousarray(array[region], dtype=np.uint8)
+            if not values.any(): continue
+            grid = to_vtk_image(np.pad(values,1), self.grid.GetSpacing(),
+                                tuple(np.asarray(self.grid.GetOrigin())-self.grid.GetSpacing()))
+            contour = self.vtk.vtkFlyingEdges3D()
+            contour.SetInputData(grid); contour.SetValue(0,.5); contour.ComputeNormalsOn(); contour.Update()
+            mapper = self.vtk.vtkPolyDataMapper()
+            mapper.SetInputData(contour.GetOutput()); mapper.ScalarVisibilityOff()
+            actor = self.vtk.vtkActor(); actor.SetMapper(mapper)
+            actor.GetProperty().SetColor(*QtGui.QColor(PARTS[key][1]).getRgbF()[:3])
+            actor.GetProperty().SetInterpolationToPhong()
+            self.renderer.AddActor(actor)
+            self.anatomy_actors[key], self.anatomy_mappers[key] = actor, mapper
+        self.update_anatomy_style()
+
+    def update_anatomy_style(self):
+        if self.anatomy_state is None: return
+        state = self.anatomy_state
+        for key, actor in self.anatomy_actors.items():
+            actor.SetVisibility(state.show3d and state.visible.get(key,True))
+            actor.GetProperty().SetOpacity(state.opacity3d)
         self.render()
 
     def refresh_components(self):
@@ -536,6 +589,7 @@ class VolumeView(QtWidgets.QWidget):
         self.volume_mapper.CroppingOff()
         if self.surface_mapper is not None:
             self.surface_mapper.RemoveAllClippingPlanes()
+        for mapper in self.anatomy_mappers.values(): mapper.RemoveAllClippingPlanes()
         if self.cut_slice is not None:
             self.cut_slice.VisibilityOff()
         if self.error_cut is not None:self.error_cut.VisibilityOff()
@@ -563,6 +617,7 @@ class VolumeView(QtWidgets.QWidget):
             plane.SetNormal(*normal)
             if self.surface_mapper is not None:
                 self.surface_mapper.AddClippingPlane(plane)
+            for mapper in self.anatomy_mappers.values(): mapper.AddClippingPlane(plane)
             if self.cut_slice is not None:
                 extent = list(self.grid.GetExtent())
                 extent[2*axis] = extent[2*axis+1] = index

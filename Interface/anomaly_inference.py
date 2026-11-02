@@ -10,6 +10,8 @@ import json
 import math
 import time
 from pathlib import Path
+from mask_conditioning import (STRUCTURES, LATENT_SHAPE, CONDITION_SHAPE, read_export,
+                               read_heart_images, pool_masks)
 
 
 def sha(path):
@@ -26,8 +28,8 @@ def write_json(path,data):
     temp.replace(path)
 
 
-def event(stage,done=0,total=0):
-    print('@ANOMALY '+json.dumps(dict(stage=stage,done=done,total=total)),flush=True)
+def event(stage,done=0,total=0,**metadata):
+    print('@ANOMALY '+json.dumps(dict(stage=stage,done=done,total=total,**metadata)),flush=True)
 
 
 def read_inputs(ct_path,mask_path):
@@ -52,20 +54,12 @@ def read_inputs(ct_path,mask_path):
 
 
 def validate_provenance(manifest_path,scale_path,saved,ae_saved,ae_path):
-    manifest=json.loads(Path(manifest_path).read_text(encoding='utf-8'))
-    scaling=json.loads(Path(scale_path).read_text(encoding='utf-8'))
-    if (manifest.get('status')!='complete' or manifest.get('encoding')!='latent_mean'
-            or manifest.get('stored_values')!='raw_unscaled'
-            or scaling.get('scale_applied_to_saved_arrays') is not False
-            or scaling.get('mean_subtracted') is not False
-            or scaling.get('scope')!='training_split_only'):
-        raise ValueError('Expected original complete mean-latent export and training-only raw scaling metadata.')
-    for key in ('checkpoint_sha256','dataset_fingerprint'):
-        if scaling[key]!=manifest[key]:raise ValueError('Scaling/export provenance mismatch.')
-    factor=float(scaling['scale_factor'])
-    if not math.isfinite(factor) or factor<=0 or tuple(manifest['latent_shape_czyx'])!=(4,52,52,52):
-        raise ValueError('Unexpected latent shape or scale factor.')
-    signature=hashlib.sha256(Path(manifest_path).read_bytes()+Path(scale_path).read_bytes()).hexdigest()
+    manifest,factor,signature=read_export(Path(manifest_path).parent)
+    if (saved.get('model_config',{}).get('in_channels')!=11
+            or saved.get('model_config',{}).get('out_channels')!=4
+            or saved.get('structures')!=list(STRUCTURES)
+            or saved.get('conditioning_method')!='channel_concatenation'):
+        raise ValueError('Select the NEW mask-conditioned diffusion checkpoint: 11 input channels, four outputs and the saved seven-mask order. The old unconditioned checkpoint is not supported here.')
     if (saved['autoencoder_sha256']!=manifest['checkpoint_sha256']
             or saved['core_config']['latent_export_signature']!=signature
             or not math.isclose(float(saved['scale_factor']),factor,rel_tol=1e-7)
@@ -73,7 +67,7 @@ def validate_provenance(manifest_path,scale_path,saved,ae_saved,ae_path):
         raise ValueError('Diffusion checkpoint, frozen AE and latent export do not match.')
     if sha(ae_path)!=manifest['checkpoint_sha256']:
         raise ValueError('Selected autoencoder does not match the frozen training checkpoint SHA256.')
-    if json.dumps(ae_saved['model_config'],sort_keys=True)!=json.dumps(manifest['model_config'],sort_keys=True):
+    if ('model_config' in manifest and json.dumps(ae_saved['model_config'],sort_keys=True)!=json.dumps(manifest['model_config'],sort_keys=True)):
         raise ValueError('Autoencoder architecture differs from the latent export.')
     config=saved['scheduler_config']
     if (config.get('prediction_type')!='epsilon' or config.get('clip_sample') is not False
@@ -88,12 +82,12 @@ def load_models(args):
         raise RuntimeError('Select the existing CUDA training Python environment; inference requires your NVIDIA GPU.')
     from generative.networks.nets import AutoencoderKL,DiffusionModelUNet
     from generative.networks.schedulers import DDIMScheduler
-    event('Loading and checking frozen model checkpoints')
+    event('Loading and checking frozen model checkpoints',phase='models')
     root=Path(args.latent_dir)
     # These are the user's trusted training checkpoints, including their saved configs.
     saved=torch.load(args.diffusion,map_location='cpu',weights_only=False)
     ae_saved=torch.load(args.autoencoder,map_location='cpu',weights_only=False)
-    manifest,factor=validate_provenance(root/'latent_manifest.json',root/'latent_scaling.json',
+    manifest,factor=validate_provenance(root/'conditioned_manifest.json',root/'latent_scaling.json',
                                        saved,ae_saved,args.autoencoder)
     ae=AutoencoderKL(**ae_saved['model_config']).to('cuda').eval().requires_grad_(False)
     ae.load_state_dict(ae_saved['model_state_dict'],strict=True)
@@ -109,10 +103,14 @@ def load_models(args):
               weights=saved.get('weights_for_inference','checkpoint_model_state_dict'),
               autoencoder_model_config=ae_saved['model_config'],diffusion_model_config=saved['model_config'],
               scheduler_config=saved['scheduler_config'],amp=bool(saved['core_config']['amp']),
+              experiment='combined_mask_conditioned_v1',structures=list(STRUCTURES),
+              conditioning_method='channel_concatenation',condition_shape_czyx=list(CONDITION_SHAPE),
+              condition_pooling='4x4x4 mean occupancy; float16 round trip then float32; no pericardium filtering',
               known_patient_split_membership=membership,
-              latent_manifest_sha256=sha(root/'latent_manifest.json'),latent_scaling_sha256=sha(root/'latent_scaling.json'))
+              conditioned_manifest_sha256=sha(root/'conditioned_manifest.json'),latent_scaling_sha256=sha(root/'latent_scaling.json'))
+    event(f'Mask-conditioned diffusion · epoch {info["epoch"]} · 7 heart masks · {info["weights"]}',phase='models',epoch=info['epoch'])
     return dict(torch=torch,ae=ae,model=model,scheduler=DDIMScheduler,device='cuda',factor=factor,
-                amp=info['amp'],encode_amp=bool(manifest.get('amp',True)),info=info)
+                amp=info['amp'],encode_amp=bool(manifest.get('configuration',{}).get('amp',info['amp'])),info=info)
 
 
 def run_case(args,context,progress=event):
@@ -122,6 +120,8 @@ def run_case(args,context,progress=event):
     torch=context['torch'];device=context['device'];ae=context['ae'];model=context['model']
     factor=context['factor'];use_amp=context['amp']
     ct,x,fg=read_inputs(args.input_ct,args.mask)
+    heart_images=read_heart_images(args.heart_masks,ct)
+    condition=pool_masks(heart_images)
     output=Path(args.output_dir)
     output.mkdir(parents=True,exist_ok=True)
     paths={key:str(output/name) for key,name in dict(
@@ -134,6 +134,8 @@ def run_case(args,context,progress=event):
                 patient=args.patient,input_ct=str(args.input_ct),mask=str(args.mask),
                 ct_sha256=sha(args.input_ct),mask_sha256=sha(args.mask),noise_level=args.noise_level,
                 seeds=args.seeds,sampling_grid_steps=1000,ddim_eta=0.,
+                heart_masks={name:dict(path=str(path),sha256=sha(path)) for name,path in zip(STRUCTURES,args.heart_masks)},
+                condition_sha256=hashlib.sha256(condition.tobytes()).hexdigest(),
                 native_grid=dict(size=ct.GetSize(),spacing=ct.GetSpacing(),origin=ct.GetOrigin(),direction=ct.GetDirection()),
                 outputs=paths,**context['info'],
                 interpretation='Exploratory reconstruction errors, not disease probabilities or a calibrated diagnosis. '
@@ -151,15 +153,17 @@ def run_case(args,context,progress=event):
         return values
     try:
         with torch.inference_mode():
-            progress('Encoding the prepared CT with the frozen autoencoder')
+            # Fixed anatomical occupancy channels stay unchanged through the reverse chain.
+            condition_tensor=torch.from_numpy(condition)[None].to(device)
+            progress('Encoding the prepared CT with the frozen autoencoder',phase='encoding')
             tensor=torch.from_numpy(np.ascontiguousarray(x))[None,None].to(device)
             with torch.amp.autocast(device_type=device,enabled=context['encode_amp']):
                 raw,_=ae.encode(tensor)
             z=raw.float()*factor
-            if tuple(z.shape[1:])!=(4,52,52,52) or not torch.isfinite(z).all():
+            if tuple(z.shape[1:])!=LATENT_SHAPE or not torch.isfinite(z).all():
                 raise ValueError('Unexpected/non-finite encoded latent.')
             del tensor,raw
-            progress('Creating the autoencoder baseline')
+            progress('Creating the autoencoder baseline',phase='baseline')
             baseline=decode(z);baseline_error=np.abs(baseline-x)
             write(baseline,paths['ae_reconstruction']);write(baseline_error,paths['ae_error'])
             write(baseline_error*fg,paths['ae_error_pericardium'])
@@ -178,15 +182,21 @@ def run_case(args,context,progress=event):
                 current=sampler.add_noise(original_samples=z,noise=noise,timesteps=t)
                 for index,step in enumerate(chain,1):
                     t=torch.full((1,),step,device=device,dtype=torch.long)
-                    with torch.amp.autocast(device_type=device,enabled=use_amp):prediction=model(current,timesteps=t)
+                    with torch.amp.autocast(device_type=device,enabled=use_amp):
+                        prediction=model(torch.cat((current,condition_tensor),dim=1),timesteps=t)
                     current,_=sampler.step(prediction.float(),step,current.float(),eta=0.)
                     done=(n-1)*len(chain)+index
                     if index==1 or index%5==0 or index==len(chain):
-                        progress(f'Diffusion seed {n}/{len(args.seeds)} · timestep {step}',done,total)
+                        progress(f'Diffusion seed {n}/{len(args.seeds)} · timestep {step}',done,total,
+                                 phase='denoising',seed_index=n,seed=seed,timestep=step)
+                progress(f'Decoding reconstruction seed {n}/{len(args.seeds)}',n*len(chain),total,
+                         phase='decoding',seed_index=n,seed=seed,timestep=0)
                 decoded=decode(current);error=np.abs(decoded-x)
                 delta=decoded-mean;mean+=delta/n;m2+=delta*(decoded-mean);mean_error+=(error-mean_error)/n
                 del current,prediction,noise
-            progress('Saving reconstruction and error maps',total,total)
+                progress(f'Reconstruction seed {n}/{len(args.seeds)} complete',n*len(chain),total,
+                         phase='seed_complete',seed_index=n,seed=seed,timestep=0)
+            progress('Saving reconstruction and error maps',total,total,phase='saving')
             write(mean,paths['reconstruction']);write(mean_error,paths['error'])
             write(mean_error*fg,paths['error_pericardium'])
             write(np.sqrt(np.maximum(m2/len(args.seeds),0))*fg,paths['variability'])
@@ -208,17 +218,20 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('input-ct','mask','autoencoder','diffusion','latent-dir','output-dir'):
         parser.add_argument('--'+name,type=Path,required=True)
+    parser.add_argument('--heart-masks',type=Path,nargs=7,required=True,
+                        help='Seven prepared masks in order: '+', '.join(STRUCTURES))
     parser.add_argument('--patient',required=True)
     parser.add_argument('--noise-level',type=int,default=250)
     parser.add_argument('--seeds',type=int,nargs='+',default=[42,123,456])
     args=parser.parse_args()
-    if not 1<=args.noise_level<=999 or any(not 0<=s<2**32 for s in args.seeds):parser.error('Invalid noise timestep or seeds.')
+    if not 1<=args.noise_level<=999 or len(args.seeds)>20 or any(not 0<=s<2**32 for s in args.seeds):parser.error('Invalid noise timestep or seeds.')
     args.seeds=list(dict.fromkeys(args.seeds))
     if Path(args.output_dir).exists() and any(Path(args.output_dir).iterdir()):
         parser.error('Inference output must be empty; previous outputs will not be overwritten.')
-    read_inputs(args.input_ct,args.mask)
+    ct,_,_=read_inputs(args.input_ct,args.mask)
+    read_heart_images(args.heart_masks,ct)
     run_case(args,load_models(args))
-    event('Anomaly maps saved')
+    event('Anomaly maps saved',phase='complete')
 
 
 if __name__=='__main__':main()

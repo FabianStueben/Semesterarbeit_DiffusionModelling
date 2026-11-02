@@ -20,7 +20,13 @@ from processing import run_pipeline, Cancelled
 from view3d import VolumeView
 from error_maps import ErrorState, ErrorControls, ScalarLoader
 from processing_preview import ProcessingPreview
+from anomaly_preview import AnomalyPreview
 from anomaly import AnomalyDialog, AnomalyWorker, AnomalyMapLoader
+from anomaly_runs import anomaly_root,run_summary,HistoryWorker,SavedRunLoader,RunHistoryDialog
+from anatomy import AnatomyState, AnatomyControls, AnatomyLoader
+from anatomy_data import align_binary, read_binary, mask_cases
+from mask_conditioning import PART_KEYS, same_grid, validate_heart_images
+from batch_preparation import source_paths, run_batch, SourceQueueDialog, BatchResultsDialog
 import scenes
 from ui_theme import CompactSpinBox, SafeComboBox, fold, icon, label, field, percentage, LaunchCard, ElidedLabel, apply_theme, SlimSlider, AdaptiveStack
 
@@ -141,16 +147,27 @@ class PipelineWorker(QtCore.QThread):
         try:
             result = run_pipeline(**self.options, cancel=self.cancel_event,
                                   report=self.log.emit, stage=self.progress.emit, preview=self.make_preview)
-            self.progress.emit('Loading prepared volume and mask…')
-            native_image = sitk.ReadImage(result['normalized_output'])
-            native_mask = sitk.ReadImage(result['mask_output'])
-            image, array = prepare_image(native_image)
-            mask = align_mask(sitk.ReadImage(result['mask_output']), image)
-            self.completed.emit({'image': image, 'array': array, 'mask': mask, 'outputs': result, 'native_image': native_image, 'native_mask': native_mask})
+            self.completed.emit(self.load_result(result))
         except Cancelled as exc:
             self.cancelled.emit(str(exc))
         except Exception as exc:
             self.failed.emit(str(exc))
+
+    def load_result(self, result):
+        self.progress.emit('Loading prepared volume and mask…')
+        native_image = sitk.ReadImage(result['normalized_output'])
+        native_mask = sitk.ReadImage(result['mask_output'])
+        image, array = prepare_image(native_image)
+        mask = align_mask(native_mask, image)
+        native_parts = {key: read_binary(record['prepared_output'])
+                        for key, record in (result.get('heartchambers_highres') or {}).items()}
+        parts = {key: sitk.GetArrayFromImage(align_binary(value, image)) for key,value in native_parts.items()}
+        if result.get('pericardial_effusion'):
+            native_parts['pericardial_effusion'] = read_binary(result['pericardial_effusion']['prepared_output'])
+            parts['pericardial_effusion'] = sitk.GetArrayFromImage(align_binary(native_parts['pericardial_effusion'], image))
+        return {'image': image, 'array': array, 'mask': mask, 'outputs': result,
+                'native_image': native_image, 'native_mask': native_mask, 'heart_parts': parts,
+                'native_heart_parts': native_parts}
 
     def make_preview(self,image):
         if self.cancel_event.is_set():
@@ -165,25 +182,59 @@ class PipelineWorker(QtCore.QThread):
                                          spacing=small.GetSpacing(),origin=small.GetOrigin()))
 
 
+class BatchPipelineWorker(PipelineWorker):
+    item_changed = QtCore.Signal(int, object)
+    batch_finished = QtCore.Signal(object, object)
+
+    def __init__(self, options, sources, parent=None):
+        super().__init__(options, parent)
+        self.sources = list(sources)
+
+    def run(self):
+        try:
+            summary = run_batch(self.options, self.sources, cancel=self.cancel_event,
+                report=self.log.emit, stage=self.progress.emit, preview=self.make_preview,
+                on_item=self.item_changed.emit)
+            last_result = None
+            for row in reversed(summary['cases']):
+                if row.get('outputs'):
+                    try:
+                        last_result = self.load_result(row['outputs'])
+                        break
+                    except Exception as exc:
+                        self.log.emit('Preparation completed but viewer loading failed: ' + str(exc))
+            self.batch_finished.emit(summary, last_result)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class PreparedCaseLoader(PipelineWorker):
+    def run(self):
+        try: self.completed.emit(self.load_result(self.options))
+        except Exception as exc: self.failed.emit(str(exc))
+
+
 class PipelineDialog(QtWidgets.QDialog):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle('Generate pericardium mask + prepare CT')
-        self.resize(900, 510)
+        self.resize(900, 660)
         self.setMinimumWidth(760)
         self.settings = QtCore.QSettings('Semesterarbeit', 'HeartCTViewer')
+        self.sources = []
         form = QtWidgets.QFormLayout(self)
         form.setContentsMargins(28,28,28,28)
         form.setHorizontalSpacing(22)
-        form.setVerticalSpacing(18)
+        form.setVerticalSpacing(12)
         form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         form.addRow(label('Prepare pericardium','heading'))
         explanation = QtWidgets.QLabel(
-            'Select an original CT NIfTI in HU. TotalSegmentator will create the pericardium mask; '
+            'Select one or several original CT NIfTI files in HU. Scans run sequentially. TotalSegmentator creates the masks; '
             'preparation then uses your training settings. Original files are preserved.')
         explanation.setWordWrap(True)
         form.addRow(explanation)
         self.source = QtWidgets.QLineEdit()
+        self.source.textEdited.connect(lambda _: self.sources.clear())
         self.output = QtWidgets.QLineEdit(str(self.settings.value(
             'output_root', str(Path(__file__).resolve().parents[1] / 'Interface_Results'))))
         candidates = [shutil.which('TotalSegmentator'),
@@ -192,12 +243,20 @@ class PipelineDialog(QtWidgets.QDialog):
                       str(Path(__file__).resolve().parents[1]/'.venv/bin/TotalSegmentator')]
         default_exe = next((p for p in candidates if p and Path(p).is_file()), '')
         self.executable = QtWidgets.QLineEdit(str(self.settings.value('totalseg_executable', default_exe)))
+        self.executable.setToolTip('Only needed when a segmentation task must run. Complete cached results can be reused without it.')
         self.add_picker(form, 'Raw CT NIfTI', self.source, 'ct')
         self.add_picker(form, 'TotalSegmentator executable', self.executable, 'exe')
         self.add_picker(form, 'Save results under', self.output, 'folder')
         self.device = SafeComboBox()
         self.device.addItems(['gpu', 'cpu'])
         form.addRow('Device', self.device)
+        self.existing_policy = SafeComboBox()
+        self.existing_policy.addItem('Skip existing outputs', 'skip')
+        self.existing_policy.addItem('Overwrite existing outputs', 'overwrite')
+        self.existing_policy.setCurrentIndex(0)
+        form.addRow('Existing outputs', self.existing_policy)
+        form.addRow(label('Reuses the case folder and skips completed steps. Overwrite reruns base preparation '
+                          'and the selected segmentation tasks. Original input CT is preserved.', 'fieldHint', True))
         self.extract_effusion = QtWidgets.QCheckBox('Also extract pericardial effusion')
         self.extract_effusion.setChecked(self.settings.value('extract_pericardial_effusion', False, type=bool))
         form.addRow(self.extract_effusion)
@@ -205,6 +264,27 @@ class PipelineDialog(QtWidgets.QDialog):
                               'Runs an additional TotalSegmentator task; its model may download on first use.',
                               'fieldHint', True)
         form.addRow(effusion_hint)
+        self.prepare_for_anomaly = QtWidgets.QCheckBox('Prepare for anomaly detection · heart masks required')
+        self.prepare_for_anomaly.setChecked(True)
+        self.prepare_for_anomaly.setToolTip('Keeps all seven heart-part masks selected. '
+                                           'Anomaly inference is started separately after preparation.')
+        form.addRow(self.prepare_for_anomaly)
+        self.extract_heart = QtWidgets.QCheckBox('Segment heart parts · high resolution')
+        # Always start ready for the mask-conditioned setup, even if an older
+        # interface saved extract_heartchambers=False in QSettings.
+        self.extract_heart.setChecked(True)
+        self.extract_heart.setToolTip('Required for anomaly detection. Turn off Prepare for anomaly detection '
+                                     'to make this optional for preparation or visualization only.')
+        self.prepare_for_anomaly.toggled.connect(self.update_heart_requirement)
+        self.update_heart_requirement()
+        form.addRow(self.extract_heart)
+        heart_hint = label('Seven colored heart parts, saved on the original and prepared grids. '
+                           'Requires a TotalSegmentator license in the selected environment '
+                           '(free academic license available). First use may download model weights.', 'fieldHint', True)
+        heart_hint.setOpenExternalLinks(True)
+        heart_hint.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        heart_hint.setText(heart_hint.text() + ' <a href="https://backend.totalsegmentator.com/license-academic/">Get academic license</a>')
+        form.addRow(heart_hint)
         parameters = QtWidgets.QLabel('208³ • 1 mm • 15 mm margin • 3 mm mask buffer • −200 to +150 HU → 0–1')
         parameters.setWordWrap(True)
         form.addRow(parameters)
@@ -214,19 +294,39 @@ class PipelineDialog(QtWidgets.QDialog):
         form.addRow(self.error)
         buttons = QtWidgets.QDialogButtonBox(
             QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setText('Generate + prepare')
+        self.generate_button = buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        self.generate_button.setText('Generate + prepare')
         buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setProperty('primary',True)
         buttons.accepted.connect(self.validate)
         buttons.rejected.connect(self.reject)
         form.addRow(buttons)
+        # Styled controls are taller than their initial unpolished size hints.
+        # Reserve their full height, including wrapped license information.
+        self.ensurePolished()
+        for row in (self.source.parentWidget(), self.executable.parentWidget(), self.output.parentWidget(), buttons):
+            row.setMinimumHeight(row.sizeHint().height())
+        heart_hint.setMinimumHeight(heart_hint.heightForWidth(700))
+
+    def update_heart_requirement(self, *_):
+        required = self.prepare_for_anomaly.isChecked()
+        if required:
+            self.extract_heart.setChecked(True)
+        self.extract_heart.setEnabled(not required)
 
     def add_picker(self, form, title, field, kind):
         row = QtWidgets.QWidget()
         layout = QtWidgets.QHBoxLayout(row)
         layout.setContentsMargins(0,0,0,0)
         layout.addWidget(field)
-        button = QtWidgets.QPushButton('Browse…')
+        button = QtWidgets.QPushButton('Select scans…' if kind == 'ct' else 'Browse…')
+        if kind == 'ct':
+            button.setToolTip('Select several files with Ctrl/Shift, or use Edit queue to add a folder.')
         def browse():
+            if kind == 'ct':
+                paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Select raw CT scans',
+                    self.sources[0] if self.sources else field.text(), 'NIfTI (*.nii *.nii.gz)')
+                if paths: self.set_sources(paths)
+                return
             if kind == 'folder':
                 path = QtWidgets.QFileDialog.getExistingDirectory(self, title, field.text())
             else:
@@ -236,21 +336,44 @@ class PipelineDialog(QtWidgets.QDialog):
                 field.setText(path)
         button.clicked.connect(browse)
         layout.addWidget(button)
+        if kind == 'ct':
+            self.queue_button = QtWidgets.QPushButton('Edit queue…')
+            self.queue_button.clicked.connect(self.edit_sources)
+            layout.addWidget(self.queue_button)
         form.addRow(title, row)
 
+    def set_sources(self, paths):
+        self.sources = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in paths))
+        multiple = len(self.sources)>1
+        self.source.setReadOnly(multiple)
+        self.source.setText(f'{len(self.sources)} CT scans selected' if multiple else self.sources[0] if self.sources else '')
+        self.source.setToolTip('\n'.join(self.sources))
+        if hasattr(self, 'generate_button'):
+            self.generate_button.setText(f'Prepare {len(self.sources)} CT scans' if multiple else 'Generate + prepare')
+
+    def edit_sources(self):
+        paths = self.sources or ([self.source.text().strip()] if self.source.text().strip() else [])
+        dialog = SourceQueueDialog(paths, self)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self.set_sources(dialog.selected_sources)
+
     def validate(self):
-        from processing import resolve_executable
         try:
-            source = Path(self.source.text().strip()).expanduser()
-            if not source.is_file() or not source.name.lower().endswith(('.nii','.nii.gz')):
-                raise ValueError('Select an existing raw CT NIfTI file.')
-            executable = resolve_executable(self.executable.text())
+            sources = source_paths(self.sources or [self.source.text().strip()])
+            executable = self.executable.text().strip()
             output = self.output.text().strip()
             if not output:
                 raise ValueError('Choose a results directory.')
-            self.options = dict(source=str(source), output_root=output,
+            if len(sources)>1 and (Path(output).expanduser()/'run.json').is_file():
+                raise ValueError('For several scans, select a common parent results folder, not a single case folder.')
+            self.update_heart_requirement()
+            self.sources = sources
+            self.options = dict(source=sources[0], output_root=output,
                                 executable=executable, device=self.device.currentText(),
-                                extract_pericardial_effusion=self.extract_effusion.isChecked())
+                                extract_pericardial_effusion=self.extract_effusion.isChecked(),
+                                extract_heartchambers=self.extract_heart.isChecked(),
+                                require_heart_masks=self.prepare_for_anomaly.isChecked(),
+                                existing_policy=self.existing_policy.currentData())
             self.settings.setValue('totalseg_executable', executable)
             self.settings.setValue('output_root', output)
             self.settings.setValue('extract_pericardial_effusion', self.extract_effusion.isChecked())
@@ -260,8 +383,11 @@ class PipelineDialog(QtWidgets.QDialog):
 
 
 class SliceView(QtWidgets.QWidget):
-    def __init__(self, name, plane, error_state=None):
+    def __init__(self, name, plane, error_state=None, anatomy_state=None):
         super().__init__()
+        self.anatomy_state, self.anatomy_artist = anatomy_state, None
+        if anatomy_state is not None:
+            anatomy_state.changed.connect(self.redraw)
         self.plane, self.array, self.artist = plane, None, None
         self.mask, self.mask_artist = None, None
         self.error_state, self.error_artist = error_state, None
@@ -364,6 +490,7 @@ class SliceView(QtWidgets.QWidget):
         self.home_limits=None
         self.volume_origin=origin
         self.error_artist = None
+        self.anatomy_artist = None
         self.array, self.spacing = array, spacing
         self.mask, self.mask_artist = None, None
         self.slider.blockSignals(True)
@@ -434,6 +561,18 @@ class SliceView(QtWidgets.QWidget):
         elif self.mask_artist is not None:
             self.mask_artist.remove()
             self.mask_artist = None
+        anatomy = self.anatomy_state
+        if anatomy is not None and anatomy.arrays:
+            rgba = anatomy.rgba(self.plane, i)
+            if self.anatomy_artist is None:
+                self.anatomy_artist = self.ax.imshow(rgba, origin=origin, aspect=aspect,
+                                                     interpolation='nearest', zorder=2.5)
+            else:
+                self.anatomy_artist.set_data(rgba)
+            self.anatomy_artist.set_visible(anatomy.show2d)
+        elif self.anatomy_artist is not None:
+            self.anatomy_artist.remove()
+            self.anatomy_artist = None
         state = self.error_state
         if state is not None and state.display_array is not None:
             scores = np.take(state.display_array,i,axis=self.plane)
@@ -464,6 +603,8 @@ class ComparisonView(QtWidgets.QWidget):
         self.orientation.currentIndexChanged.connect(self.refresh)
         toolbar.addWidget(self.orientation)
         layout.addLayout(toolbar)
+        self.run_info=label('Noise timestep: unknown · imported reconstruction','fieldHint',True)
+        layout.addWidget(self.run_info)
         row=QtWidgets.QHBoxLayout()
         self.views=[SliceView('Original',0),SliceView('Reconstruction',0),
                     SliceView('Original + error',0,state)]
@@ -526,11 +667,18 @@ class Viewer(QtWidgets.QMainWindow):
         file_menu.addAction(self.save_scene_as_action)
         self.image = self.array = self.mask_array = None
         self.current_results_dir = None
+        self.batch_dialog = None
         self.native_image = self.native_mask = None
+        self.source_ct_path=self.case_directory=None
+        self.anomaly_run_metadata={}
+        self.comparison_run_metadata={}
+        self.native_heart_parts = {}
+        self.anomaly_mask_error = 'Prepare or import all seven heart masks.'
         self.prepared_input_eligible = False
         self.anomaly_maps = {}
         self.anomaly_reconstructions = {}
         self.error_state = ErrorState(self)
+        self.anatomy_state = AnatomyState(self)
         self.reconstruction = None
         root = QtWidgets.QWidget()
         root.setObjectName('appRoot')
@@ -663,7 +811,8 @@ class Viewer(QtWidgets.QMainWindow):
         group = self.window_section.body_layout
         self.show_ct_2d = QtWidgets.QCheckBox('Show CT image')
         self.show_ct_2d.setChecked(True)
-        self.show_ct_2d.setToolTip('Turn off to view only the heatmap. CT and green mask overlay are hidden in the 2D slices and comparison error panel.')
+        self.show_ct_2d.setToolTip('Hides CT and the green pericardium overlay in the slices and comparison error panel. '
+                                    'Error maps and colored anatomy layers have independent visibility controls.')
         self.show_ct_2d.toggled.connect(self.update_2d_visibility)
         group.addWidget(self.show_ct_2d)
         self.reset_2d_view = QtWidgets.QPushButton('Reset zoom & pan')
@@ -709,6 +858,10 @@ class Viewer(QtWidgets.QMainWindow):
         self.remove_mask.setEnabled(False)
         self.remove_mask.clicked.connect(self.clear_mask)
         group.addWidget(self.remove_mask)
+        self.anatomy_section = fold(settings,'Heart parts & effusion')
+        self.anatomy_controls = AnatomyControls(self.anatomy_state)
+        self.anatomy_controls.import_requested.connect(self.choose_anatomy)
+        self.anatomy_section.body_layout.addWidget(self.anatomy_controls)
         self.reconstruction_section = fold(settings,'Reconstruction')
         group = self.reconstruction_section.body_layout
         self.import_reconstruction = QtWidgets.QPushButton('Import reconstruction')
@@ -718,7 +871,7 @@ class Viewer(QtWidgets.QMainWindow):
         group.addWidget(label('Adds a linked original / reconstruction comparison.','fieldHint',True))
         self.anomaly_section = fold(settings,'Anomaly detection')
         group = self.anomaly_section.body_layout
-        self.anomaly_hint = label('Prepare or open a normalized 208³ CT at 1 mm and import its pericardium mask.','fieldHint',True)
+        self.anomaly_hint = label('Load the prepared normalized CT, pericardium and all seven heart masks.','fieldHint',True)
         group.addWidget(self.anomaly_hint)
         self.anomaly_button = QtWidgets.QPushButton('Run anomaly detection')
         self.anomaly_button.setProperty('primary',True)
@@ -754,11 +907,14 @@ class Viewer(QtWidgets.QMainWindow):
         slice_layout = QtWidgets.QHBoxLayout(slice_page)
         slice_layout.setContentsMargins(0,12,0,0)
         slice_layout.setSpacing(12)
-        self.views = [SliceView('Axial',0,self.error_state),SliceView('Coronal',1,self.error_state),SliceView('Sagittal',2,self.error_state)]
+        self.views = [SliceView('Axial',0,self.error_state,self.anatomy_state),
+                      SliceView('Coronal',1,self.error_state,self.anatomy_state),
+                      SliceView('Sagittal',2,self.error_state,self.anatomy_state)]
         for view in self.views:
             slice_layout.addWidget(view,1)
         self.tabs.addTab(slice_page,icon('slice',size=18),'2D slices')
-        self.volume_view = VolumeView(self,self.error_state)
+        self.volume_view = VolumeView(self,self.error_state,self.anatomy_state)
+        self.volume_view.anatomy_controls.import_requested.connect(self.choose_anatomy)
         sidebar_layout.insertWidget(0,self.volume_view.actions_panel)
         self.volume_view.actions_panel.hide()
         self.tabs.addTab(self.volume_view,icon('cube',size=18),'3D volume')
@@ -772,6 +928,9 @@ class Viewer(QtWidgets.QMainWindow):
         self.processing_preview = ProcessingPreview(self)
         self.processing_preview.warning.connect(self.log_preview_warning)
         self.viewer_stack.addWidget(self.processing_preview)
+        self.anomaly_preview=AnomalyPreview(self)
+        self.anomaly_preview.warning.connect(self.log_preview_warning)
+        self.viewer_stack.addWidget(self.anomaly_preview)
         content.addWidget(self.viewer_stack,1)
 
         self.processing_panel = QtWidgets.QFrame()
@@ -783,6 +942,10 @@ class Viewer(QtWidgets.QMainWindow):
         process_top.addWidget(self.process_status,1)
         self.log_toggle = QtWidgets.QToolButton()
         self.log_toggle.setText('Show log')
+        self.show_batch_button = QtWidgets.QPushButton('Batch queue / results…')
+        self.show_batch_button.hide()
+        self.show_batch_button.clicked.connect(self.show_batch_results)
+        process_top.addWidget(self.show_batch_button)
         self.log_toggle.setCheckable(True)
         process_top.addWidget(self.log_toggle)
         self.open_results_button = QtWidgets.QPushButton('Open results')
@@ -967,6 +1130,13 @@ class Viewer(QtWidgets.QMainWindow):
         dialog = PipelineDialog(self)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
+        sources = dialog.sources or [dialog.options['source']]
+        batch = len(sources)>1
+        self.show_batch_button.setVisible(batch)
+        if batch:
+            if self.batch_dialog is not None: self.batch_dialog.close(); self.batch_dialog.deleteLater()
+            self.batch_dialog = BatchResultsDialog(sources, self)
+            self.batch_dialog.open_case.connect(self.open_batch_case)
         self.processing_panel.show()
         self.log_box.clear()
         self.log_toggle.setChecked(False)
@@ -977,20 +1147,74 @@ class Viewer(QtWidgets.QMainWindow):
         self.sidebar.hide()
         self._prior_case_info = self.info.full_text
         self.info.setText('Original CT · −100 to 200 HU preview · automatic Z-axis rotation')
-        self.case_name.setText(Path(dialog.options['source']).name)
+        self.case_name.setText(f'Preparing {len(sources)} CT scans' if batch else Path(dialog.options['source']).name)
         self.case_state.setText('Preparing')
         self.processing_preview.begin()
-        self.progress_bar.setRange(0,0)
+        self.progress_bar.setRange(0,len(sources) if batch else 0)
+        self.progress_bar.setValue(0)
         self.cancel_process.setEnabled(True)
         self.set_busy(True)
-        self.worker = PipelineWorker(dialog.options, parent=self)
+        self.worker = (BatchPipelineWorker(dialog.options, sources, parent=self) if batch
+                       else PipelineWorker(dialog.options, parent=self))
         self.worker.progress.connect(self.set_process_stage)
         self.worker.preview_ready.connect(self.processing_preview.set_data)
         self.worker.log.connect(self.log_box.appendPlainText)
-        self.worker.completed.connect(self.pipeline_completed)
-        self.worker.failed.connect(self.pipeline_failed)
+        if batch:
+            self.worker.item_changed.connect(self.batch_item_changed)
+            self.worker.batch_finished.connect(self.batch_completed)
+        else:
+            self.worker.completed.connect(self.pipeline_completed)
+        self.worker.failed.connect(self.batch_failed if batch else self.pipeline_failed)
         self.worker.cancelled.connect(self.pipeline_cancelled)
         self.worker.finished.connect(self.load_finished)
+        self.worker.start()
+
+    def show_batch_results(self):
+        if self.batch_dialog is not None:
+            self.batch_dialog.show();self.batch_dialog.raise_();self.batch_dialog.activateWindow()
+
+    def batch_item_changed(self, index, row):
+        if self.batch_dialog is None: return
+        self.batch_dialog.update_item(index,row)
+        if row['status']=='running':
+            self.case_name.setText(f"[{index+1}/{len(self.batch_dialog.rows)}] {Path(row['source']).name}")
+            self.processing_preview.begin()
+        self.progress_bar.setValue(sum(r['status'] not in ('pending','running','not_started') for r in self.batch_dialog.rows))
+
+    def batch_completed(self, report, payload):
+        if payload is not None: self.pipeline_completed(payload)
+        else: self.stop_processing_preview()
+        self.batch_dialog.finish(report)
+        self.progress_bar.setRange(0,len(report['cases']))
+        self.progress_bar.setValue(sum(r['status'] not in ('pending','running','not_started') for r in report['cases']))
+        self.set_process_stage(self.batch_dialog.summary.text())
+        self.current_results_dir=report['report_dir']
+        self.open_results_button.setEnabled(True)
+        self.open_results_button.setToolTip(report['report_dir'])
+        self.result_info.setText('Batch reports: '+report['report_dir']+' · use Batch queue / results to open a case.')
+        self.show_batch_results()
+
+    def batch_failed(self, message):
+        self.pipeline_failed(message)
+        if self.batch_dialog is not None:
+            for index,row in enumerate(self.batch_dialog.rows):
+                if row['status'] in ('pending','running'):
+                    row=dict(row,status='failed' if row['status']=='running' else 'not_started',error=message)
+                    self.batch_dialog.update_item(index,row)
+            self.batch_dialog.summary.setText('Batch stopped · see details/log')
+            self.batch_dialog.set_running(False)
+            self.show_batch_results()
+
+    def open_batch_case(self, outputs):
+        if self.worker is not None and self.worker.isRunning():return
+        self.batch_dialog.hide();self.batch_dialog.set_running(True)
+        self.set_busy(True)
+        self.statusBar().showMessage('Loading selected prepared case…')
+        self.worker=PreparedCaseLoader(outputs,parent=self)
+        self.worker.completed.connect(self.pipeline_completed)
+        self.worker.failed.connect(self.show_error)
+        self.worker.finished.connect(self.load_finished)
+        self.worker.finished.connect(lambda:self.batch_dialog.set_running(False))
         self.worker.start()
 
     def set_process_stage(self, message):
@@ -1013,10 +1237,20 @@ class Viewer(QtWidgets.QMainWindow):
         self.stop_processing_preview()
         outputs = result['outputs']
         self.set_volume(result['image'], result['array'], Path(outputs['normalized_output']).name, native_image=result.get('native_image'))
+        self.source_ct_path=outputs['normalized_output']
+        self.case_directory=outputs['run_dir']
         self.set_mask(result['mask'], Path(outputs['mask_output']).name, native_mask=result.get('native_mask'))
+        if result.get('heart_parts'):
+            self.set_anatomy(result['heart_parts'],native_images=result.get('native_heart_parts'))
         self.progress_bar.setRange(0,1)
         self.progress_bar.setValue(1)
-        self.set_process_stage('Completed — prepared CT and mask loaded')
+        actions = list(outputs.get('steps', {}).values())
+        if actions and all(action == 'reused' for action in actions):
+            self.set_process_stage('Completed — all selected outputs reused')
+        elif 'reused' in actions:
+            self.set_process_stage('Completed — existing outputs reused; missing results generated')
+        else:
+            self.set_process_stage('Completed — prepared CT and masks loaded')
         self.current_results_dir = outputs['run_dir']
         self.open_results_button.setEnabled(True)
         self.open_results_button.setToolTip(self.current_results_dir)
@@ -1027,6 +1261,49 @@ class Viewer(QtWidgets.QMainWindow):
                       f"Effusion voxels: {effusion['raw_voxels']} original / {effusion['prepared_voxels']} prepared.")
             self.result_info.setText('Saved results: ' + self.current_results_dir + '\n' + status +
                                      '\nPrepared effusion mask: ' + effusion['prepared_output'])
+        if outputs.get('heartchambers_highres'):
+            path = str(Path(next(iter(outputs['heartchambers_highres'].values()))['prepared_output']).parent)
+            self.result_info.setText(self.result_info.full_text + '\nHeart parts loaded · prepared masks: ' + path)
+
+    def choose_anatomy(self):
+        if self.image is None or (self.worker is not None and self.worker.isRunning()): return
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, 'Select heartchambers_highres masks folder', '')
+        if not folder: return
+        cases = mask_cases(folder)
+        selected = None
+        if len(cases) > 1:
+            selected, accepted = QtWidgets.QInputDialog.getItem(
+                self, 'Select CT scan', 'This folder contains several scans. Import masks for:', cases, 0, False)
+            if not accepted: return
+        self.set_busy(True)
+        self.statusBar().showMessage('Loading and aligning heart-part masks…')
+        self.worker = AnatomyLoader(folder, self.image, self, scan_stem=selected)
+        self.worker.loaded.connect(self.loaded_anatomy)
+        self.worker.failed.connect(self.show_error)
+        self.worker.finished.connect(self.load_finished)
+        self.worker.start()
+
+    def loaded_anatomy(self, arrays):
+        self.set_anatomy(arrays,native_images=self.worker.native_images)
+
+    def set_anatomy(self, arrays, native_images=None):
+        if any(a.shape != self.array.shape or not np.isin(a, (0, 1)).all() for a in arrays.values()):
+            raise ValueError('Anatomy masks must be binary and aligned to the loaded CT.')
+        self.native_heart_parts = {key:sitk.Image(value) for key,value in (native_images or {}).items()}
+        # Older scenes store only display arrays. They are usable for inference
+        # only when the display and native grids are exactly the same.
+        if native_images is None and same_grid(self.image,self.native_image):
+            for key,array in arrays.items():
+                native=sitk.GetImageFromArray(array.astype(np.uint8));native.CopyInformation(self.native_image)
+                self.native_heart_parts[key]=native
+        try:
+            validate_heart_images(self.native_heart_parts,self.native_image)
+            self.anomaly_mask_error=''
+        except ValueError as exc:self.anomaly_mask_error=str(exc)
+        self.anatomy_state.set_layers(arrays)
+        self.anatomy_section.set_expanded(bool(arrays))
+        self.volume_view.anatomy_section.set_expanded(bool(arrays))
+        self.statusBar().showMessage(f'{len(arrays)} colored anatomy layers loaded · Heart parts & effusion settings')
 
     def pipeline_failed(self, message):
         self.stop_processing_preview()
@@ -1045,14 +1322,47 @@ class Viewer(QtWidgets.QMainWindow):
         self.progress_bar.setValue(0)
 
     def choose_anomaly(self):
-        if not self.prepared_input_eligible or self.native_mask is None:return
+        if not self.prepared_input_eligible:return
         if self.worker is not None and self.worker.isRunning():return
-        dialog = AnomalyDialog(self)
+        project=Path(__file__).resolve().parents[1]
+        output_root=anomaly_root(self.source_ct_path,self.case_directory,self.case_name.full_text,project)
+        settings=QtCore.QSettings('Semesterarbeit','HeartCTViewer')
+        roots=[output_root,project/'Interface_Results/anomaly']
+        legacy=settings.value('anomaly/output_root','')
+        if legacy:roots.append(Path(str(legacy)))
+        if self.current_results_dir:roots.append(Path(self.current_results_dir))
+        self.set_busy(True)
+        self.statusBar().showMessage('Finding previous anomaly runs for this CT…')
+        worker=HistoryWorker(roots,self.native_image,self.case_name.full_text,self)
+        self.worker=worker
+        def finished():
+            self.load_finished()
+            if worker.error:self.show_error(worker.error);return
+            self.present_anomaly_history(worker.rows,output_root)
+        worker.finished.connect(finished);worker.start()
+
+    def present_anomaly_history(self,rows,output_root):
+        can_run=self.native_mask is not None and not self.anomaly_mask_error
+        reason=self.anomaly_mask_error if self.native_mask is not None else 'Import the matching pericardium and seven prepared heart masks.'
+        history=RunHistoryDialog(rows,output_root,can_run,reason,self)
+        if history.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return
+        if history.action=='view':
+            self.open_anomaly_run(history.run_dir);return
+        dialog = AnomalyDialog(self,output_root=output_root)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:return
         self.start_anomaly(dialog.options)
 
+    def open_anomaly_run(self,path):
+        if self.worker is not None and self.worker.isRunning():return
+        self.set_busy(True);self.statusBar().showMessage('Loading saved anomaly run…')
+        self.worker=SavedRunLoader(path,self.native_image,self.image,self)
+        self.worker.completed.connect(self.anomaly_completed)
+        self.worker.failed.connect(self.show_error)
+        self.worker.finished.connect(self.load_finished)
+        self.worker.start()
+
     def start_anomaly(self,options):
-        if not self.prepared_input_eligible or self.native_mask is None:return
+        if not self.prepared_input_eligible or self.native_mask is None or self.anomaly_mask_error:return
         if self.worker is not None and self.worker.isRunning():return
         self.processing_panel.show()
         self.log_box.clear()
@@ -1061,8 +1371,12 @@ class Viewer(QtWidgets.QMainWindow):
         self.process_status.setText('Starting frozen-model anomaly detection…')
         self.set_busy(True)
         self.cancel_process.setEnabled(True)
+        self.anomaly_preview.begin(self.native_heart_parts,options)
+        self.viewer_stack.setCurrentWidget(self.anomaly_preview);self.sidebar.hide()
+        # The waiting page has its own progress; keep log/cancel controls pinned.
+        self.progress_bar.hide();self.result_info.hide();self.run_anomaly_after_prepare.hide()
         self.worker = AnomalyWorker(options,self.native_image,self.native_mask,
-                                    self.case_name.full_text,self.image,self)
+                                    self.case_name.full_text,self.image,self,heart_masks=self.native_heart_parts)
         self.worker.created.connect(self.anomaly_created)
         self.worker.progress.connect(self.anomaly_progress)
         self.worker.log.connect(self.log_box.appendPlainText)
@@ -1079,6 +1393,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.result_info.setText('Anomaly results: '+path)
 
     def anomaly_progress(self,payload):
+        self.anomaly_preview.update_progress(payload)
         stage=str(payload.get('stage','Running anomaly inference'))
         self.process_status.setText(stage)
         self.statusBar().showMessage(stage)
@@ -1086,20 +1401,37 @@ class Viewer(QtWidgets.QMainWindow):
         self.progress_bar.setRange(0,max(0,total))
         if total:self.progress_bar.setValue(int(payload.get('done',0)))
 
+    def stop_anomaly_preview(self):
+        if not self.anomaly_preview.active:return
+        self.anomaly_preview.stop()
+        self.viewer_stack.setCurrentIndex(0);self.sidebar.show()
+        self.progress_bar.show();self.result_info.show();self.run_anomaly_after_prepare.show()
+
     def anomaly_completed(self,result):
+        self.stop_anomaly_preview()
+        self.anomaly_run_metadata=result['report']
         self.anomaly_maps=result['maps']
         self.anomaly_reconstructions=result['reconstructions']
         self.anomaly_map_choice.setCurrentIndex(0)
-        self.set_reconstruction(result['reconstruction'],'Diffusion mean reconstruction',result['reconstruction_metadata'])
+        self.set_reconstruction(result['reconstruction'],'Diffusion mean reconstruction',result['reconstruction_metadata'],run_metadata=self.anomaly_run_metadata)
         self.set_error_map(result['error'],'Diffusion mean absolute error',result['error_metadata'])
         self.tabs.setCurrentIndex(0)
         self.case_state.setText('Frozen-model error map')
+        report=result['report']
+        model_kind='Mask-conditioned diffusion · 7 heart masks' if report.get('conditioning_method')=='channel_concatenation' else 'Diffusion (earlier model)'
+        model_note=f'{model_kind} · epoch {report.get("epoch","unknown")} · {run_summary(report)}'
+        self.current_results_dir=result['run_dir']
+        self.open_results_button.setEnabled(True);self.open_results_button.setToolTip(result['run_dir'])
+        self.processing_panel.show()
+        self.result_info.setText('Anomaly results: '+result['run_dir']+'\n'+model_note)
+        self.log_box.appendPlainText(model_note)
         self.anomaly_section.set_expanded(True)
         self.progress_bar.setRange(0,1);self.progress_bar.setValue(1)
-        self.process_status.setText('Completed — diffusion reconstruction and error overlay loaded')
-        self.statusBar().showMessage('Frozen-model reconstruction error loaded • Results saved • 3D mask exclusion remains available')
+        self.process_status.setText('Run loaded — '+run_summary(report))
+        self.statusBar().showMessage('Reconstruction and error maps loaded • '+run_summary(report))
 
     def anomaly_failed(self,message):
+        self.stop_anomaly_preview()
         self.progress_bar.setRange(0,1);self.progress_bar.setValue(0)
         self.log_toggle.setChecked(True)
         self.log_box.appendPlainText('ERROR: '+message)
@@ -1107,6 +1439,7 @@ class Viewer(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.critical(self,'Anomaly inference failed',message)
 
     def anomaly_cancelled(self,message):
+        self.stop_anomaly_preview()
         self.progress_bar.setRange(0,1);self.progress_bar.setValue(0)
         self.log_box.appendPlainText(message)
         self.process_status.setText('Anomaly inference cancelled — partial results retained')
@@ -1124,7 +1457,8 @@ class Viewer(QtWidgets.QMainWindow):
         self.worker.start()
 
     def anomaly_selection_loaded(self,result):
-        self.set_reconstruction(result['reconstruction'],'Matching reconstruction',result['reconstruction_metadata'])
+        self.set_reconstruction(result['reconstruction'],'Matching reconstruction',result['reconstruction_metadata'],
+                                run_metadata=self.anomaly_run_metadata,baseline=self.anomaly_map_choice.currentIndex()==2)
         self.set_error_map(result['error'],result['name'],result['error_metadata'])
         self.tabs.setCurrentIndex(0)
 
@@ -1193,8 +1527,11 @@ class Viewer(QtWidgets.QMainWindow):
         self.remove_error.setEnabled(False)
         self.case_state.setText('CT volume')
 
-    def set_reconstruction(self,array,name,metadata):
+    def set_reconstruction(self,array,name,metadata,run_metadata=None,baseline=False):
         self.reconstruction=array
+        self.comparison_run_metadata=dict(run_metadata or {})
+        self.comparison_baseline=bool(baseline)
+        self.comparison.run_info.setText(run_summary(self.comparison_run_metadata,baseline))
         self.reconstruction_section.set_expanded(True)
         self.comparison.set_data(self.array,array,self.image.GetSpacing(),self.image.GetOrigin())
         self.comparison.set_window(self.level.value(),self.width.value())
@@ -1273,13 +1610,18 @@ class Viewer(QtWidgets.QMainWindow):
         self.import_mask.setEnabled(not busy and self.image is not None)
         self.import_error.setEnabled(not busy and self.image is not None)
         self.import_reconstruction.setEnabled(not busy and self.image is not None)
+        self.anatomy_controls.import_button.setEnabled(not busy and self.image is not None)
+        self.volume_view.anatomy_controls.import_button.setEnabled(not busy and self.image is not None)
         self.remove_error.setEnabled(not busy and self.error_state.array is not None)
-        ready=self.prepared_input_eligible and self.native_mask is not None
-        self.anomaly_button.setEnabled(not busy and ready)
-        self.run_anomaly_after_prepare.setEnabled(not busy and ready)
+        ready=self.prepared_input_eligible and self.native_mask is not None and not self.anomaly_mask_error
+        self.anomaly_button.setEnabled(bool(not busy and self.prepared_input_eligible))
+        self.run_anomaly_after_prepare.setEnabled(bool(not busy and self.prepared_input_eligible))
         self.anomaly_map_choice.setEnabled(not busy and bool(self.anomaly_maps))
-        self.anomaly_hint.setText('Ready · prepared CT and pericardium mask loaded.' if ready else
-            'Prepare or open a normalized 208³ CT at 1 mm and import its pericardium mask.')
+        self.anomaly_hint.setText('Ready · prepared CT, pericardium and 7/7 heart masks · new mask-conditioned model.' if ready else
+            ('Prepare or open a normalized 208³ CT at 1 mm and import its pericardium mask.'
+             if not self.prepared_input_eligible or self.native_mask is None else self.anomaly_mask_error))
+        self.anomaly_button.setToolTip('View saved runs, or start a new run. '+self.anomaly_hint.text())
+        self.run_anomaly_after_prepare.setToolTip(self.anomaly_button.toolTip())
         for control in (self.show_mask, self.opacity, self.center_mask, self.remove_mask):
             control.setEnabled(not busy and self.mask_array is not None)
 
@@ -1306,14 +1648,21 @@ class Viewer(QtWidgets.QMainWindow):
 
     def loaded_native_volume(self,image,array,name):
         self.set_volume(image,array,name,native_image=self.worker.native_image)
+        if self.worker.path and Path(self.worker.path).is_file():self.source_ct_path=str(Path(self.worker.path).resolve())
 
     def set_volume(self, image, array, name, native_image=None):
+        self.stop_anomaly_preview()
         if self.scene_cache is not None:
             self.scene_cache.cleanup()
             self.scene_cache=None
         self.scene_path=None
+        self.source_ct_path=self.case_directory=None
+        self.anomaly_run_metadata={};self.comparison_run_metadata={};self.comparison_baseline=False
+        self.comparison.run_info.setText('Noise timestep: unknown · imported reconstruction')
         self.native_image=sitk.Image(native_image if native_image is not None else image)
         self.native_mask=None
+        self.native_heart_parts={}
+        self.anomaly_mask_error='Prepare or import all seven heart masks.'
         values=sitk.GetArrayViewFromImage(self.native_image)
         self.prepared_input_eligible=(self.native_image.GetSize()==(208,208,208)
             and np.allclose(self.native_image.GetSpacing(),(1,1,1),rtol=0,atol=1e-5)
@@ -1323,6 +1672,9 @@ class Viewer(QtWidgets.QMainWindow):
         self.anomaly_map_choice.setEnabled(False)
         self.image, self.array = image, array
         self.volume_view.set_volume(image,array)
+        self.anatomy_state.reset(image.GetSpacing())
+        self.anatomy_section.set_expanded(False)
+        self.volume_view.anatomy_section.set_expanded(False)
         self.error_state.reset(array)
         for group in (self.heatmap_section,self.mask_section,self.reconstruction_section):
             group.set_expanded(False)
@@ -1382,6 +1734,7 @@ class Viewer(QtWidgets.QMainWindow):
             self.statusBar().showMessage('Please wait for the current task to finish (or cancel processing) before closing.')
             event.ignore()
         else:
+            self.anomaly_preview.stop(wait=True)
             self.processing_preview.stop()
             self.volume_view.shutdown()
             if self.scene_cache is not None:self.scene_cache.cleanup()

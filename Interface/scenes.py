@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
 from PySide6 import QtCore,QtWidgets
+from anatomy_data import PARTS
 
 FORMAT='heart-ct-scene'
 VERSION=1
@@ -21,6 +22,8 @@ MAPS=('error','error_pericardium','ae_error','variability')
 RECONS=('reconstruction','ae_reconstruction')
 ASSETS={'image':'data/display_ct.mha','native_image':'data/native_ct.mha','native_mask':'data/native_mask.mha',
         'mask':'data/mask.npy','error':'data/error.npy','reconstruction':'data/reconstruction.npy'}
+ASSETS.update({f'anatomy_{key}':f'data/anatomy_{key}.npy' for key in PARTS})
+ASSETS.update({f'native_anatomy_{key}':f'data/native_anatomy_{key}.mha' for key in PARTS})
 ALLOWED={'scene.json',*ASSETS.values(),*[f'generated/{key}.nii.gz' for key in MAPS+RECONS]}
 
 
@@ -48,9 +51,9 @@ def restore_controls(owner,names,values):
 def folds(viewer):
     groups={}
     for prefix,owner,names in [
-        ('2d',viewer,('heatmap_section','window_section','mask_section','reconstruction_section','anomaly_section')),
+        ('2d',viewer,('heatmap_section','window_section','mask_section','anatomy_section','reconstruction_section','anomaly_section')),
         ('3d',viewer.volume_view,('heatmap_section','ct_section','surface_section','focus_section',
-                                'clipping_section','camera_section','renderer_section'))]:
+                                'clipping_section','camera_section','renderer_section','anatomy_section'))]:
         for name in names:groups[prefix+'.'+name]=getattr(owner,name)
     groups['2d.error_range']=viewer.error_controls.range_section
     groups['3d.error_range']=viewer.volume_view.error_controls.range_section
@@ -109,12 +112,21 @@ def capture(viewer):
         sidebar_positions={str(k):v for k,v in offsets.items()},tab=viewer.tabs.currentIndex(),
         window=dict(width=viewer.size().width(),height=viewer.size().height(),maximized=viewer.isMaximized()),
         generated_selection=viewer.anomaly_map_choice.currentIndex(),results_directory=viewer.current_results_dir)
+    document.update(source_ct_path=viewer.source_ct_path,case_directory=viewer.case_directory,
+                    anomaly_run_metadata=viewer.anomaly_run_metadata,
+                    comparison_run_metadata=viewer.comparison_run_metadata,
+                    comparison_baseline=viewer.comparison_baseline)
     data=dict(image=sitk.Image(viewer.image),native_image=sitk.Image(viewer.native_image),
               native_mask=sitk.Image(viewer.native_mask) if viewer.native_mask is not None else None,
               mask=np.array(viewer.mask_array,copy=True) if viewer.mask_array is not None else None,
               error=np.array(state.array,copy=True) if state.array is not None else None,
               reconstruction=np.array(viewer.reconstruction,copy=True) if viewer.reconstruction is not None else None)
     generated={**viewer.anomaly_maps,**viewer.anomaly_reconstructions}
+    anatomy = viewer.anatomy_state
+    document['anatomy'] = dict(visible=dict(anatomy.visible), show2d=anatomy.show2d, show3d=anatomy.show3d,
+                               opacity2d=anatomy.opacity2d, opacity3d=anatomy.opacity3d)
+    data.update({f'anatomy_{key}':np.array(array,copy=True) for key,array in anatomy.arrays.items()})
+    data.update({f'native_anatomy_{key}':sitk.Image(image) for key,image in viewer.native_heart_parts.items()})
     return document,data,dict(generated)
 
 
@@ -165,6 +177,11 @@ def validate_document(doc):
     if 'map_label' in metadata and not isinstance(metadata['map_label'],str):raise ValueError('Invalid map label.')
     if 'coverage' in metadata and (not isinstance(metadata['coverage'],(int,float)) or not 0<=metadata['coverage']<=1):raise ValueError('Invalid spatial coverage.')
     if doc.get('results_directory') is not None and not isinstance(doc['results_directory'],str):raise ValueError('Invalid results directory.')
+    for key in ('source_ct_path','case_directory'):
+        if doc.get(key) is not None and not isinstance(doc[key],str):raise ValueError('Invalid scene case path.')
+    for key in ('anomaly_run_metadata','comparison_run_metadata'):
+        if not isinstance(doc.get(key,{}),dict):raise ValueError('Invalid anomaly run metadata.')
+    if type(doc.get('comparison_baseline',False)) is not bool:raise ValueError('Invalid comparison method.')
     if type(doc.get('volume_built')) is not bool:raise ValueError('Invalid 3D scene state.')
     window=doc.get('window',{})
     if any(type(window.get(k)) is not int or not 1<=window[k]<=16384 for k in ('width','height')):
@@ -219,6 +236,16 @@ def validate_document(doc):
     if not isinstance(doc.get('folds'),dict) or any(type(x) is not bool for x in doc['folds'].values()):raise ValueError('Invalid panel state.')
     if not isinstance(doc.get('sidebar_positions'),dict) or any(type(v) is not int or v<0 for v in doc['sidebar_positions'].values()):raise ValueError('Invalid sidebar offset.')
     if doc.get('generated_selection') not in range(4):raise ValueError('Invalid generated map selection.')
+    anatomy=doc.get('anatomy')
+    if anatomy is not None:
+        if not isinstance(anatomy,dict) or set(anatomy)!=set(('visible','show2d','show3d','opacity2d','opacity3d')):
+            raise ValueError('Invalid anatomy settings.')
+        if not isinstance(anatomy['visible'],dict) or set(anatomy['visible'])-set(PARTS):
+            raise ValueError('Invalid anatomy labels.')
+        if any(type(value) is not bool for value in [anatomy['show2d'],anatomy['show3d'],*anatomy['visible'].values()]):
+            raise ValueError('Invalid anatomy visibility.')
+        if any(type(anatomy[key]) not in (int,float) or not 0<=anatomy[key]<=1 for key in ('opacity2d','opacity3d')):
+            raise ValueError('Invalid anatomy opacity.')
     for key,name in doc.get('assets',{}).items():
         if ASSETS.get(key)!=name:raise ValueError('Invalid scene asset path.')
     if not {'image','native_image'}.issubset(doc.get('assets',{})):raise ValueError('Scene is missing its CT volumes.')
@@ -273,6 +300,13 @@ def load_scene(path):
                 if value.shape!=shape or value.dtype.kind not in 'biuf' or not np.isfinite(value).all():raise ValueError('Invalid embedded '+key+'.')
                 if key=='mask' and (not np.isin(value,(0,1)).all() or not value.any()):raise ValueError('Invalid embedded mask.')
                 if key=='error' and value.min()<0:raise ValueError('Invalid negative error values.')
+        for key in PARTS:
+            array=data.get('anatomy_'+key)
+            if array is not None and (array.shape!=shape or array.dtype.kind not in 'biuf' or not np.isin(array,(0,1)).all()):
+                raise ValueError('Invalid anatomy mask: '+key)
+            native=data.get('native_anatomy_'+key)
+            if native is not None and not np.isin(sitk.GetArrayViewFromImage(native),(0,1)).all():
+                raise ValueError('Invalid native anatomy mask: '+key)
         native_mask=data.get('native_mask')
         if native_mask is not None:
             values=sitk.GetArrayViewFromImage(native_mask)
@@ -311,7 +345,20 @@ def apply(viewer,result):
     viewer.set_volume(data['image'],sitk.GetArrayFromImage(data['image']),doc['case_name'],native_image=data['native_image'])
     viewer.scene_cache=result['cache']
     if data.get('mask') is not None:viewer.set_mask(data['mask'],doc['mask_name'],native_mask=data.get('native_mask'))
-    if data.get('reconstruction') is not None:viewer.set_reconstruction(data['reconstruction'],doc['reconstruction_name'],{})
+    arrays={key:data['anatomy_'+key] for key in PARTS if 'anatomy_'+key in data}
+    native={key:data['native_anatomy_'+key] for key in PARTS if 'native_anatomy_'+key in data}
+    viewer.set_anatomy(arrays,native_images=native or None)
+    anatomy=doc.get('anatomy',{})
+    state=viewer.anatomy_state
+    for key in ('show2d','show3d','opacity2d','opacity3d'):
+        if key in anatomy:setattr(state,key,anatomy[key])
+    state.visible={key:anatomy.get('visible',{}).get(key,True) for key in arrays}
+    state.changed.emit('style')
+    viewer.source_ct_path=doc.get('source_ct_path');viewer.case_directory=doc.get('case_directory')
+    viewer.anomaly_run_metadata=doc.get('anomaly_run_metadata',{})
+    if data.get('reconstruction') is not None:
+        viewer.set_reconstruction(data['reconstruction'],doc['reconstruction_name'],{},
+                                  run_metadata=doc.get('comparison_run_metadata'),baseline=doc.get('comparison_baseline',False))
     if data.get('error') is not None:viewer.set_error_map(data['error'],doc['error_name'],doc.get('error_metadata',{}))
     state=viewer.error_state
     for name in STYLE:setattr(state,name,doc['error_style'][name])

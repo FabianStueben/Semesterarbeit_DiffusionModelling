@@ -16,6 +16,9 @@ from PySide6 import QtCore,QtWidgets
 from processing import Cancelled,stop_process
 from ui_theme import label,fold,CompactSpinBox
 from anomaly_inference import read_inputs,write_json
+from anomaly_runs import image_identity,load_saved_run
+from mask_conditioning import (EXPERIMENT, STRUCTURES, PART_KEYS, read_export,
+                               autoencoder_path, validate_heart_images)
 
 
 def validate_options(options):
@@ -29,8 +32,9 @@ def validate_options(options):
         if not path.is_file():raise ValueError('Select an existing '+key+' checkpoint.')
         result[key]=str(path)
     root=Path(result['latent_dir']).expanduser().resolve()
-    for name in ('latent_manifest.json','latent_scaling.json'):
-        if not (root/name).is_file():raise ValueError('Select the original latent export folder containing '+name+'.')
+    for name in ('conditioned_manifest.json','latent_scaling.json'):
+        if not (root/name).is_file():raise ValueError('Select the NEW conditioned export folder containing '+name+'.')
+    read_export(root)
     result['latent_dir']=str(root)
     result['output_root']=str(Path(result['output_root']).expanduser().resolve())
     if not 1<=int(result['noise_level'])<=999:raise ValueError('Noise timestep must be between 1 and 999.')
@@ -42,39 +46,43 @@ def validate_options(options):
 
 
 class AnomalyDialog(QtWidgets.QDialog):
-    def __init__(self,parent=None):
+    def __init__(self,parent=None,output_root=None):
         super().__init__(parent)
-        self.setWindowTitle('Run frozen-model anomaly detection')
+        self.setWindowTitle('Run mask-conditioned anomaly detection')
         self.resize(900,650)
         self.settings=QtCore.QSettings('Semesterarbeit','HeartCTViewer')
         project=Path(__file__).resolve().parents[1]
         outer=QtWidgets.QVBoxLayout(self);outer.setContentsMargins(24,24,24,24)
         outer.addWidget(label('Generate anomaly maps','heading'))
-        outer.addWidget(label('Use your frozen autoencoder and matching diffusion checkpoint. '
-                              'The prepared CT and mask stay unchanged. Results are reconstruction-error scores.','subtle',True))
+        outer.addWidget(label('Use the new diffusion model with the frozen autoencoder and all seven prepared heart masks. '
+                              'Results are reconstruction-error scores.','subtle',True))
         scroll=QtWidgets.QScrollArea();scroll.setWidgetResizable(True)
         content=QtWidgets.QWidget();form=QtWidgets.QFormLayout(content)
         form.setVerticalSpacing(12);form.setHorizontalSpacing(16)
         form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         scroll.setWidget(content);outer.addWidget(scroll,1)
-        def saved(key,default):return str(self.settings.value('anomaly/'+key,str(default)))
-        latent=project/'data/diffusion_inputs/combined_ldm_v1/latents'
+        def saved(key,default):return str(self.settings.value(self.setting_key(key),str(default)))
+        latent=project/'data/diffusion_inputs'/EXPERIMENT
         self.latent_dir=QtWidgets.QLineEdit(saved('latent_dir',latent))
         candidates=[project/'.venv/bin/python',Path.home()/'.venv/bin/python']
         default_python=next((str(p) for p in candidates if p.is_file()),'')
         self.python=QtWidgets.QLineEdit(saved('python',default_python))
-        self.diffusion=QtWidgets.QLineEdit(saved('diffusion',project/'data/diffusion_training/combined_ldm_v1/best.pt'))
+        self.diffusion=QtWidgets.QLineEdit(saved('diffusion',project/'data/diffusion_training'/EXPERIMENT/'best.pt'))
         default_ae=''
-        try:default_ae=json.loads((Path(self.latent_dir.text())/'latent_manifest.json').read_text(encoding='utf-8'))['checkpoint']
+        try:
+            root=Path(self.latent_dir.text())
+            default_ae=autoencoder_path(root,json.loads((root/'conditioned_manifest.json').read_text(encoding='utf-8')))
         except (OSError,ValueError,KeyError):pass
         self.autoencoder=QtWidgets.QLineEdit(saved('autoencoder',default_ae))
-        self.output_root=QtWidgets.QLineEdit(saved('output_root',project/'Interface_Results/anomaly'))
+        self.case_output_root=output_root
+        self.output_root=QtWidgets.QLineEdit(str(output_root) if output_root is not None else saved('output_root',project/'Interface_Results/anomaly'))
         for title,field,kind in [('Training Python',self.python,'python'),('Frozen autoencoder',self.autoencoder,'model'),
-                                 ('Diffusion checkpoint',self.diffusion,'model'),('Latent export folder',self.latent_dir,'folder'),
+                                 ('Diffusion checkpoint',self.diffusion,'model'),('Conditioned export folder',self.latent_dir,'folder'),
                                  ('Save results under',self.output_root,'folder')]:self.picker(form,title,field,kind)
         self.latent_dir.editingFinished.connect(self.find_ae)
-        form.addRow(label('Latent export: the original folder with latent_manifest.json and latent_scaling.json. '
-                          'Select checkpoints from your own training run.','fieldHint',True))
+        form.addRow(label('Conditioned export: data/diffusion_inputs/combined_mask_conditioned_v1, containing '
+                          'conditioned_manifest.json and latent_scaling.json. The frozen autoencoder must match this export. '
+                          'Heart masks are taken from the loaded case, independently of overlay visibility.','fieldHint',True))
         advanced=QtWidgets.QVBoxLayout()
         self.inference_section=fold(advanced,'Inference settings')
         group=self.inference_section.body_layout
@@ -92,9 +100,17 @@ class AnomalyDialog(QtWidgets.QDialog):
         buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setProperty('primary',True)
         buttons.accepted.connect(self.validate);buttons.rejected.connect(self.reject)
         outer.addWidget(buttons)
+    @staticmethod
+    def setting_key(key):
+        # Never silently reuse old four-channel model/export selections on upgrade.
+        prefix='anomaly_mask_conditioned/' if key in ('autoencoder','diffusion','latent_dir') else 'anomaly/'
+        return prefix+key
     def picker(self,form,title,field,kind):
         row=QtWidgets.QWidget();layout=QtWidgets.QHBoxLayout(row);layout.setContentsMargins(0,0,0,0)
-        layout.addWidget(field,1);button=QtWidgets.QPushButton('Browse…');layout.addWidget(button)
+        layout.addWidget(field,1)
+        if field is self.output_root and self.case_output_root is not None:
+            field.setReadOnly(True);form.addRow(title,row);return
+        button=QtWidgets.QPushButton('Browse…');layout.addWidget(button)
         def browse():
             if kind=='folder':path=QtWidgets.QFileDialog.getExistingDirectory(self,title,field.text())
             else:path,_=QtWidgets.QFileDialog.getOpenFileName(self,title,field.text(),
@@ -104,7 +120,9 @@ class AnomalyDialog(QtWidgets.QDialog):
         button.clicked.connect(browse);form.addRow(title,row)
     def find_ae(self):
         if self.autoencoder.text().strip():return
-        try:self.autoencoder.setText(json.loads((Path(self.latent_dir.text())/'latent_manifest.json').read_text(encoding='utf-8'))['checkpoint'])
+        try:
+            root=Path(self.latent_dir.text())
+            self.autoencoder.setText(str(autoencoder_path(root,json.loads((root/'conditioned_manifest.json').read_text(encoding='utf-8')))))
         except (OSError,ValueError,KeyError):pass
     def validate(self):
         try:
@@ -113,7 +131,8 @@ class AnomalyDialog(QtWidgets.QDialog):
             options.update(noise_level=int(self.noise_level.value()),seeds=self.seeds.text().replace(',',' ').split())
             self.options=validate_options(options)
             for key,value in self.options.items():
-                self.settings.setValue('anomaly/'+key,' '.join(map(str,value)) if key=='seeds' else value)
+                if key=='output_root' and self.case_output_root is not None:continue
+                self.settings.setValue(self.setting_key(key),' '.join(map(str,value)) if key=='seeds' else value)
             self.accept()
         except (ValueError,TypeError) as exc:self.error.setText(str(exc))
 
@@ -157,34 +176,45 @@ class AnomalyWorker(QtCore.QThread):
     completed=QtCore.Signal(object)
     failed=QtCore.Signal(str)
     cancelled=QtCore.Signal(str)
-    def __init__(self,options,image,mask,case_name,display_reference,parent=None):
+    def __init__(self,options,image,mask,case_name,display_reference,parent=None,heart_masks=None):
         super().__init__(parent)
         self.options=options;self.image=sitk.Image(image);self.mask=sitk.Image(mask)
         self.case_name=case_name;self.display_reference=sitk.Image(display_reference)
+        self.heart_masks={key:sitk.Image(value) for key,value in (heart_masks or {}).items() if key in PART_KEYS}
         self.cancel_event=threading.Event();self.run_dir=None
     def run(self):
         record={}
         try:
             options=validate_options(self.options)
+            validate_heart_images(self.heart_masks,self.image)
             if self.cancel_event.is_set():raise Cancelled('Cancelled before anomaly inference.')
-            self.run_dir=Path(options['output_root'])/(datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:8])
+            self.run_dir=Path(options['output_root'])/(f't{int(options["noise_level"]):04d}_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:8])
             self.run_dir.mkdir(parents=True,exist_ok=False);self.created.emit(str(self.run_dir))
             inputs=self.run_dir/'inputs';inputs.mkdir()
             ct_path=inputs/'prepared_normalized.nii.gz';mask_path=inputs/'pericardium.nii.gz'
-            self.progress.emit(dict(stage='Saving native prepared CT and mask for inference',done=0,total=0))
+            self.progress.emit(dict(stage='Saving native prepared CT, pericardium and seven heart masks',done=0,total=0,phase='inputs'))
             sitk.WriteImage(self.image,str(ct_path),True)
             # Imported masks are aligned directly to the native CT, not through a display reformat.
             mask=sitk.Resample(self.mask,self.image,sitk.Transform(3,sitk.sitkIdentity),sitk.sitkNearestNeighbor,0,sitk.sitkUInt8)
             sitk.WriteImage(mask,str(mask_path),True)
             read_inputs(ct_path,mask_path)
+            heart_paths=[]
+            for key,name in zip(PART_KEYS,STRUCTURES):
+                if self.cancel_event.is_set():raise Cancelled('Cancelled while saving inference inputs.')
+                path=inputs/(name+'.nii.gz')
+                # Copy exact native masks; do not reconstruct them from display arrays.
+                sitk.WriteImage(self.heart_masks[key],str(path),True)
+                heart_paths.append(str(path))
             match=re.search(r'IRM[_-](\d{2})-(\d{4})(?!\d)',self.case_name,re.I)
             patient=f'IRM_{match[1]}-{match[2]}' if match else 'case_'+hashlib.sha256(sitk.GetArrayViewFromImage(self.image).tobytes()).hexdigest()[:12]
             output=self.run_dir/'outputs'
             command=[options['python'],'-u',str(Path(__file__).with_name('anomaly_inference.py')),
                      '--input-ct',str(ct_path),'--mask',str(mask_path),'--autoencoder',options['autoencoder'],
                      '--diffusion',options['diffusion'],'--latent-dir',options['latent_dir'],'--output-dir',str(output),
+                     '--heart-masks',*heart_paths,
                      '--patient',patient,'--noise-level',str(options['noise_level']),'--seeds',*map(str,options['seeds'])]
             record=dict(status='running',case_name=self.case_name,patient=patient,options=options,command=command,
+                        case_identity=image_identity(self.image),
                         started_utc=datetime.now(timezone.utc).isoformat())
             write_json(self.run_dir/'run.json',record)
             self.log.emit('Run folder: '+str(self.run_dir))
@@ -192,28 +222,13 @@ class AnomalyWorker(QtCore.QThread):
             if self.cancel_event.is_set():raise Cancelled('Cancelled before loading anomaly maps.')
             result=json.loads((output/'run_report.json').read_text(encoding='utf-8'))
             if result.get('status')!='complete':raise ValueError('Inference did not report successful completion.')
-            from error_maps import align_scalar
-            maps={}
-            for key in ('error','error_pericardium','ae_error','variability'):
-                path=Path(result['outputs'][key]).resolve()
-                if output.resolve() not in path.parents:raise ValueError('Inference output path leaves its run folder.')
-                if not path.is_file():raise ValueError('Inference output missing: '+key)
-                maps[key]=str(path)
-            reconstructions={}
-            for key in ('reconstruction','ae_reconstruction'):
-                path=Path(result['outputs'][key]).resolve()
-                if output.resolve() not in path.parents or not path.is_file():raise ValueError('Invalid reconstruction output path.')
-                reconstructions[key]=str(path)
-            reconstruction=Path(reconstructions['reconstruction'])
-            error,metadata=align_scalar(sitk.ReadImage(maps['error']),self.display_reference)
-            reconstructed,rmeta=align_scalar(sitk.ReadImage(str(reconstruction)),self.display_reference,'reconstruction')
+            if result.get('conditioning_method')!='channel_concatenation' or result.get('structures')!=list(STRUCTURES):
+                raise ValueError('Inference did not confirm the new seven-mask conditioning protocol.')
+            payload=load_saved_run(self.run_dir,self.image,self.display_reference)
             if self.cancel_event.is_set():raise Cancelled('Cancelled while loading anomaly maps; generated files retained.')
             record.update(status='complete',finished_utc=datetime.now(timezone.utc).isoformat())
             write_json(self.run_dir/'run.json',record)
-            self.completed.emit(dict(error=error,error_metadata=metadata,reconstruction=reconstructed,
-                                     reconstruction_metadata=rmeta,run_dir=str(self.run_dir),maps=maps,
-                                     reconstructions=reconstructions,
-                                     report=result,output_dir=str(output)))
+            self.completed.emit(payload)
         except Exception as exc:
             record.update(status='cancelled' if isinstance(exc,Cancelled) else 'failed',error=str(exc))
             if self.run_dir is not None and self.run_dir.is_dir():
