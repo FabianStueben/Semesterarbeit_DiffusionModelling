@@ -1,28 +1,20 @@
 #!/usr/bin/env python3
-"""Replace combined trunk_cavities files with pericardium-only binary masks.
+"""Extract pericardium masks into the 2020/2021 year folders.
 
-Put this script in the project's Scripts folder (or beside Semi_Healthy_Images),
-then run:
-    python3 2_extract_pericardium_masks.py
+Install in Scripts, then run from the project root:
+    python3 Scripts/2_extract_pericardium_masks.py
+    python3 Scripts/2_extract_pericardium_masks.py --dry-run
 
-Optional preview, with no changes:
-    python3 2_extract_pericardium_masks.py --dry-run
+Defaults: data/2020 and data/2021. Override with --folder YEAR_FOLDER
+(repeatable). Searches recursively, including <CT stem>_seg directories.
+Accepts <CT stem>_trunk_cavities.nii[.gz], or trunk_cavities.nii[.gz]
+inside a <CT stem>_seg directory. Saves <CT stem>_pericardium.nii.gz
+at the year folder's top level. No CT resampling or preparation is performed.
 
-From Scripts, the default input is ../Semi_Healthy_Images. All remaining combined
-masks are processed, including the copied 2014-2019 reserve cases. Previously
-extracted *_pericardium files are skipped. Original filename prefixes and
-extensions are retained; no subfolders are created.
-
-Dependencies: numpy and SimpleITK (same as the supplied preparation script).
-Official labels checked 2026-10-06:
-https://github.com/wasserth/TotalSegmentator/blob/master/totalsegmentator/map_to_binary.py
-0 = background; 1 = abdominal_cavity; 2 = thoracic_cavity;
-3 = pericardium; 4 = mediastinum.
-
-This script does not crop, resample, dilate, normalize, or modify CT files.
-It processes only *_trunk_cavities.nii and *_trunk_cavities.nii.gz directly
-inside the specified folder. Each source is deleted only after the saved
-pericardium mask has been reopened and verified.
+Extracts label 3 as uint8, preserving the source geometry. Reopens and
+verifies the final output before deleting the combined source. Removes empty
+_seg directories afterward; folders containing other files are retained.
+Existing differing outputs are never overwritten. Dependencies: numpy, SimpleITK.
 """
 from __future__ import annotations
 
@@ -45,7 +37,7 @@ SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 PROJECT_DIRECTORY = (SCRIPT_DIRECTORY.parent
                      if SCRIPT_DIRECTORY.name.lower() == 'scripts'
                      else SCRIPT_DIRECTORY)
-DEFAULT_FOLDER = PROJECT_DIRECTORY / 'Semi_Healthy_Images'
+DEFAULT_FOLDERS = [PROJECT_DIRECTORY / 'data' / year for year in ('2020', '2021')]
 REPORT_FIELDS = ('source', 'pericardium_file', 'status', 'pericardium_voxels', 'note')
 
 
@@ -84,13 +76,34 @@ def sync_directory(folder: Path) -> None:
         os.close(fd)
 
 
-def extract_one(source: Path, dry_run: bool = False) -> dict:
+def output_path(source: Path, folder: Path) -> Path:
     match = NAME_PATTERN.fullmatch(source.name)
-    if not match:
-        raise ValueError(f'Unsupported input filename: {source.name}')
-    target = source.with_name(match['prefix'] + '_pericardium' + match['extension'])
-    if source.is_symlink() or target.is_symlink():
-        raise ValueError('Symlinks are not processed; use ordinary files in Semi_Healthy_Images.')
+    seg_dirs = [p for p in source.relative_to(folder).parents
+                if p.name.lower().endswith('_seg')]
+    # Use the closest case directory for generic TotalSegmentator filenames.
+    case_prefix = seg_dirs[0].name[:-4] if seg_dirs else None
+    if match:
+        prefix = match['prefix']
+        if case_prefix and prefix != case_prefix:
+            raise ValueError(f'Filename/case folder mismatch: {source}')
+    elif source.name.lower() in ('trunk_cavities.nii', 'trunk_cavities.nii.gz') and case_prefix:
+        prefix = case_prefix
+    else:
+        raise ValueError(f'Cannot identify CT filename prefix: {source}')
+    return folder / (prefix + '_pericardium.nii.gz')
+
+
+def discover_sources(folder: Path) -> list[Path]:
+    return sorted(p for p in folder.rglob('*')
+                  if p.is_file() and (NAME_PATTERN.fullmatch(p.name)
+                  or p.name.lower() in ('trunk_cavities.nii', 'trunk_cavities.nii.gz')))
+
+
+def extract_one(source: Path, folder: Path, dry_run: bool = False) -> dict:
+    target = output_path(source, folder)
+    if source.is_symlink() or target.is_symlink() or any(
+            p.is_symlink() for p in source.parents if p != folder):
+        raise ValueError('Symlinks are not processed.')
     original_digest = None if dry_run else digest(source)
     combined = sitk.ReadImage(str(source))
     if combined.GetDimension() != 3 or combined.GetNumberOfComponentsPerPixel() != 1:
@@ -112,10 +125,10 @@ def extract_one(source: Path, dry_run: bool = False) -> dict:
         validate_saved_mask(target, mask)
     if dry_run:
         return {'source': str(source), 'pericardium_file': str(target), 'status': 'preview',
-                'pericardium_voxels': voxels, 'note': 'Would save/verify mask, then delete combined source.'}
+                'pericardium_voxels': voxels, 'note': 'Would save/verify mask in year folder, delete combined source, and remove empty _seg folder.'}
     reused = target.exists()
     if not reused:
-        fd, name = tempfile.mkstemp(prefix='.pericardium-', suffix=match['extension'], dir=source.parent)
+        fd, name = tempfile.mkstemp(prefix='.pericardium-', suffix='.nii.gz', dir=target.parent)
         os.close(fd)
         temporary = Path(name)
         try:
@@ -135,14 +148,25 @@ def extract_one(source: Path, dry_run: bool = False) -> dict:
     validate_saved_mask(target, mask)
     with target.open('rb') as handle:
         os.fsync(handle.fileno())
-    sync_directory(source.parent)
+    sync_directory(target.parent)
     if digest(source) != original_digest:
         raise RuntimeError('Source changed during extraction. It has NOT been deleted.')
     source.unlink()
+    cleanup_note = ''
+    # Only remove empty segmentation folders; do not delete unrelated contents.
+    for parent in source.parents:
+        if parent == folder:
+            break
+        if parent.name.lower().endswith('_seg'):
+            try:
+                parent.rmdir()
+                cleanup_note += f' Removed empty folder {parent.name}.'
+            except OSError:
+                cleanup_note += f' Retained nonempty folder {parent.name}.'
     return {'source': str(source), 'pericardium_file': str(target), 'status': 'replaced',
             'pericardium_voxels': voxels,
             'note': ('Reused verified existing pericardium mask; ' if reused else '')
-                    + 'Saved mask verified; combined source deleted.'}
+                    + 'Saved mask verified; combined source deleted.' + cleanup_note}
 
 
 def save_report(path: Path, records: list[dict]) -> None:
@@ -161,44 +185,58 @@ def save_report(path: Path, records: list[dict]) -> None:
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--folder', type=Path, default=DEFAULT_FOLDER,
-                        help='Flat image folder; default: project/Semi_Healthy_Images (parent of Scripts, or beside the script).')
+    parser.add_argument('--folder', type=Path, action='append',
+                        help='Year folder to search recursively; repeatable. Default: data/2020 and data/2021.')
     parser.add_argument('--dry-run', action='store_true', help='Inspect and preview; create/delete nothing.')
     args = parser.parse_args(argv)
-    folder = args.folder.expanduser().resolve()
-    if not folder.is_dir():
-        parser.error(f'Folder not found: {folder}\nUse --folder /path/to/Semi_Healthy_Images')
-    files = sorted(p for p in folder.iterdir() if p.is_file() and NAME_PATTERN.fullmatch(p.name))
-    print(f'Folder: {folder}\nCombined trunk_cavities files: {len(files)}', flush=True)
-    if not files:
-        print('Nothing to replace. Existing pericardium masks and CT files are unchanged.')
+    folders = list(dict.fromkeys(p.expanduser().resolve() for p in (args.folder or DEFAULT_FOLDERS)))
+    for folder in folders:
+        if not folder.is_dir():
+            parser.error(f'Folder not found: {folder}. Use --folder /path/to/year')
+    jobs = [(folder, source) for folder in folders for source in discover_sources(folder)]
+    targets = {}
+    for folder, source in jobs:
+        try:
+            target = output_path(source, folder)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if target in targets:
+            parser.error(f'Multiple combined masks map to {target}: {targets[target]} and {source}. Nothing changed.')
+        targets[target] = source
+    print(f'Combined masks found: {len(jobs)}', flush=True)
+    if not jobs:
+        print('No combined masks found. Existing pericardium masks are unchanged.')
         return 0
     print('PREVIEW: no changes.' if args.dry_run else
-          'Saving verified pericardium masks, then deleting their combined trunk_cavities files.', flush=True)
+          'Saving verified masks in year folders, deleting combined sources and removing empty _seg folders.', flush=True)
     start = time.monotonic()
     records = []
     errors = 0
-    for number, source in enumerate(files, 1):
+    for number, (folder, source) in enumerate(jobs, 1):
         try:
-            record = extract_one(source, args.dry_run)
-            print(f'[{number}/{len(files)}] {record["status"].upper()}: '
+            record = extract_one(source, folder, args.dry_run)
+            print(f'[{number}/{len(jobs)}] {record["status"].upper()}: '
                   f'{Path(record["pericardium_file"]).name} ({record["pericardium_voxels"]:,} voxels)', flush=True)
         except (OSError, ValueError, RuntimeError) as exc:
             errors += 1
             record = {'source': str(source), 'pericardium_file': '', 'status': 'error',
                       'pericardium_voxels': '', 'note': str(exc)}
-            print(f'[{number}/{len(files)}] ERROR: {source.name}: {exc}', flush=True)
+            print(f'[{number}/{len(jobs)}] ERROR: {source.name}: {exc}', flush=True)
         records.append(record)
     if not args.dry_run:
-        report = folder / 'pericardium_extraction_report.csv'
-        try:
-            save_report(report, records)
-        except OSError as exc:
-            print(f'Could not save report: {exc}', flush=True)
-            return 2
-        print(f'Report: {report}')
+        for folder in folders:
+            report = folder / 'pericardium_extraction_report.csv'
+            year_records = [r for r in records if Path(r['source']).is_relative_to(folder)]
+            if not year_records:
+                continue
+            try:
+                save_report(report, year_records)
+            except OSError as exc:
+                print(f'Could not save report: {exc}', flush=True)
+                return 2
+            print(f'Report: {report}')
     print(f'Finished in {time.monotonic() - start:.1f} seconds: '
-          f'{len(files) - errors} successful, {errors} errors.')
+          f'{len(jobs) - errors} successful, {errors} errors.')
     return 2 if errors else 0
 
 

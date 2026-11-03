@@ -3,6 +3,10 @@ from pathlib import Path
 from PySide6 import QtCore, QtGui, QtWidgets
 
 ICONS = {
+    'eye': '<path d="M2 16s5-9 14-9 14 9 14 9-5 9-14 9S2 16 2 16z"/><circle cx="16" cy="16" r="4"/>',
+    'eye_off': '<path d="M4 4l24 24M12 8c10-4 18 8 18 8s-2 4-6 6M19 24C9 27 2 16 2 16s2-4 6-6"/>',
+    'info': '<circle cx="16" cy="16" r="12"/><path d="M16 14v9M16 9v1"/>',
+    'save': '<path d="M5 4h19l4 5v19H5zM10 4v9h13V4M10 28V18h13v10"/>',
     'nifti': '<path d="M7 3h9l5 5v18H7z"/><path d="M16 3v6h5M11 14h6M11 18h6M11 22h4"/><path d="M3 8v21h15"/>',
     'dicom': '<path d="M3 8h10l3 3h13v15H3z"/><path d="M3 8V5h9l3 3h11v3"/><rect x="9" y="15" width="6" height="6" rx="1"/><path d="M19 16h6M19 20h6"/>',
     'prepare': '<path d="M16 27S4 20 4 12a7 7 0 0 1 12-5 7 7 0 0 1 12 5c0 8-12 15-12 15z"/><path d="M8 16h5l2-5 3 10 2-5h4"/>',
@@ -54,7 +58,8 @@ class ElidedLabel(QtWidgets.QLabel):
         self._update()
 
     def _update(self):
-        super().setText(self.fontMetrics().elidedText(self.full_text,QtCore.Qt.TextElideMode.ElideMiddle,max(20,self.width())))
+        text=self.formatter(self.full_text) if callable(getattr(self,'formatter',None)) else self.full_text
+        super().setText(self.fontMetrics().elidedText(text,QtCore.Qt.TextElideMode.ElideMiddle,max(20,self.width())))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -152,11 +157,17 @@ class CollapsibleSection(QtWidgets.QWidget):
         self.header.setChecked(expanded)
         self.header.setArrowType(QtCore.Qt.ArrowType.DownArrow if expanded else QtCore.Qt.ArrowType.RightArrow)
         self.header.setAccessibleDescription('Expanded' if expanded else 'Collapsed')
-        self.body.setVisible(expanded)
+        if not getattr(self,'detached',False):self.body.setVisible(expanded)
         self.updateGeometry()
 
     def is_expanded(self):
         return self.header.isChecked()
+
+    def take_body(self):
+        """Keep old fold state for scenes while moving controls into an inspector."""
+        self.detached=True;self.layout().removeWidget(self.body);self.body.setParent(None)
+        self.body_layout.setContentsMargins(0,0,0,0);self.body.show()
+        return self.body
 
 
 def fold(layout,title,expanded=False):
@@ -218,11 +229,18 @@ class AdaptiveStack(QtWidgets.QStackedWidget):
         return self.currentWidget().minimumSizeHint() if self.currentWidget() else super().minimumSizeHint()
 
 
+class PercentSpinBox(CompactSpinBox):
+    def __init__(self,parent=None):
+        super().__init__(parent);self.setDecimals(0);self.setRange(0,100);self.setSuffix('%')
+        self.setFixedWidth(76);self.setObjectName('compactValue')
+    def setText(self,text):self.setValue(float(text.strip().rstrip('%')))
+
+
 def percentage(layout, title, value):
     row = QtWidgets.QHBoxLayout()
     row.addWidget(label(title,'fieldLabel'))
     row.addStretch()
-    number = label(f'{value}%','valueLabel')
+    number = PercentSpinBox();number.setValue(value)
     row.addWidget(number)
     layout.addLayout(row)
     slider = SlimSlider(QtCore.Qt.Orientation.Horizontal)
@@ -230,6 +248,8 @@ def percentage(layout, title, value):
     slider.setRange(0,100)
     slider.setValue(value)
     slider.valueChanged.connect(lambda v:number.setText(f'{v}%'))
+    slider.rangeChanged.connect(number.setRange)
+    number.valueChanged.connect(lambda v:slider.setValue(int(v)))
     layout.addWidget(slider)
     return slider,number
 
@@ -314,6 +334,23 @@ def apply_theme(window):
         QToolButton#sectionToggle:hover { background:#EEF3FC; border-color:#B8CDED; }
         QToolButton#sectionToggle:checked { background:#ECF2FF; border-color:#CCDAF3; color:#285CC8; }
         QToolButton#sectionToggle:focus { border-color:#3268DF; }
+        QToolButton#sectionToggle { background:transparent; border:0; border-top:1px solid #E4EAF2;
+            border-radius:0; padding:11px 2px; color:#52647D; font-weight:500; }
+        QToolButton#sectionToggle:checked { background:transparent; border:0; border-top:1px solid #E4EAF2; color:#285CC8; }
+        QToolButton#sectionToggle:hover { background:#F6F9FE; border:0; border-top:1px solid #E4EAF2; }
+        QPushButton#segmentButton { padding:6px 2px; font-size:11px; border-radius:4px; min-width:0; }
+        QPushButton#segmentButton:checked { background:#3268DF; color:white; border-color:#3268DF; }
+        QFrame#layerRow { border:0; border-radius:7px; background:transparent; }
+        QFrame#layerRow[selected="true"] { background:#EAF0FF; border-left:3px solid #3268DF; }
+        QPushButton#layerSelect { background:transparent; border:0; text-align:left; padding:7px 4px; font-weight:500; }
+        QToolButton#layerEye { background:transparent; border:0; padding:5px; }
+        QToolButton#smallTool { padding:5px 8px; font-size:12px; }
+        QDoubleSpinBox { padding:5px 7px; padding-right:23px; }
+        QDoubleSpinBox#compactValue { padding:5px 7px; color:#285CC8; }
+        QAbstractSpinBox QLineEdit { border:none; padding:0; min-height:0; background:transparent; }
+        QDoubleSpinBox#compactValue::up-button, QDoubleSpinBox#compactValue::down-button {width:0; height:0; border:none;}
+        QDoubleSpinBox#compactValue::up-arrow, QDoubleSpinBox#compactValue::down-arrow {image:none; width:0; height:0;}
+        QDoubleSpinBox::up-button, QDoubleSpinBox::down-button { width:18px; }
         QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox { background:white; color:#233249;
             border:1px solid #D6DFEB; border-radius:6px; min-height:18px; padding:8px; selection-background-color:#3268DF; }
         QLineEdit:focus, QDoubleSpinBox:focus, QComboBox:focus { border-color:#3268DF; }

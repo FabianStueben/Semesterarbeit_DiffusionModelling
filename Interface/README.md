@@ -10,6 +10,55 @@ Replace the files inside Interface when prompted. Keep your existing Interface/q
 
 The interface needs no new packages. Model inference uses your existing CUDA training Python environment with PyTorch, monai-generative, SimpleITK and NumPy; these do not need to be installed in .venv-interface.
 
+## Layers and inspector
+
+The workspace now follows the Layers + inspector design. The four pinned rows are
+CT volume, Error map, Heart parts and Pericardium. Select a row to see only that
+layer's controls; its eye button controls visibility in the current 2D or 3D view.
+Use the + button or top Import menu to load a layer. Open scan offers NIfTI and
+DICOM, Prepare starts the existing preparation workflow, and Save scene uses the
+same current file as Ctrl+S. The short scan heading retains the complete original
+filename internally; hover it or use the information button for full details.
+
+Drag the thin handle to the right of the sidebar to resize it (264–480 px, bounded
+to keep the image view usable). Layer rows and Run anomaly detection remain pinned
+while only the selected inspector scrolls. In 3D, Build / refresh 3D also stays
+pinned. View tools contains clipping, focus/mask exclusion, camera and renderer
+settings. Results contains reconstruction import and the generated-map selector.
+Selections and scroll offsets are retained per layer and view, including the
+comparison tab. The new scene files retain the sidebar width and inspector state;
+older scenes remain supported.
+
+Opacity values are editable alongside their sliders. Thresholds and color maxima
+show three significant digits while idle, expanding to full available precision
+for editing. Focusing a number or saving a scene does not round its stored value.
+Full precision is also available in tooltips. Wheel/trackpad movement over fields,
+sliders and closed dropdowns continues to scroll the inspector without changing
+values. Existing CT preparation, model inputs, anomaly history and inference are
+unchanged.
+
+### Heatmap palettes
+
+The primary swatches are Inferno, Viridis, Cyan and Custom. More contains Cividis,
+Turbo and the legacy Magma palette. Region buttons select Whole CT, Foreground or
+the pericardium Mask; Mask is disabled until a mask is loaded. Auto range and
+Hotspots still change display thresholds only.
+
+Under Advanced settings, adjust gamma, reverse colors, or change low-error opacity
+independently of overall opacity. Custom gradients support 2–8 stops. Select a stop
+and use Stop color…; drag an interior stop or edit its fractional position. Endpoint
+positions stay at 0 and 1. Add stop inserts a stop in the largest gap; Remove stop
+removes an interior stop. Editing a gradient selects Custom automatically. Reversal
+affects colors, preserving which values the opacity and threshold suppress.
+
+Save preset… stores the palette, stops, direction and low-error opacity for later
+use through Load preset…. Reusing a preset name replaces that color preset. These
+presets do not change the data-specific threshold or color maximum. Scenes embed
+their own complete palette settings, so custom gradients also travel with a scene.
+All palettes use the same color sampling in 2D slices, 3D volume, cut slices and
+legends. 3D brightness remains a separate display-only adjustment. Stored CT/error
+values and anomaly calculations do not change.
+
 ## Prepare multiple CT scans
 
 1. Open **Prepare Mask** and click **Select scans…**. Select several original CT
@@ -148,8 +197,8 @@ folder at a time.
    Follow the license setup instructions provided by TotalSegmentator. Model weights
    may download on first use. A missing license/task or failed prediction appears
    in the processing log; completed CT/pericardium files remain in the run folder.
-4. On success, colored masks load automatically. Expand **Heart parts & effusion**
-   in the 2D or 3D settings. Each checkbox has a color swatch and toggles one part:
+4. On success, colored masks load automatically. Select **Heart parts** in the
+   layer list in 2D or 3D. Each checkbox has a color swatch and toggles one part:
    myocardium, left/right atria, left/right ventricles, aorta and pulmonary artery.
    Hover a part to see its volume on the currently loaded CT grid. Empty labels
    are identified in the tooltip.
@@ -169,8 +218,8 @@ preparation, anomaly inference, or error exclusion. The 3D crop limits surfaces 
 the same preview region as the CT. Disable Crop near mask and rebuild to inspect
 vessel sections elsewhere within the loaded CT crop.
 
-For already segmented cases, load the corresponding CT, expand Heart parts & effusion,
-and choose **Import heart masks folder…**. Select the directory directly containing
+For already segmented cases, load the corresponding CT, select Heart parts,
+and choose **Import heart masks…**. Select the directory directly containing
 named binary files such as `myocardium.nii.gz`, `atrium_left.nii.gz`, etc. `.nii` also
 works. Model versions that save `heart_myocardium.nii.gz`, `heart_atrium_left.nii.gz`,
 `heart_ventricle_left.nii.gz`, `heart_atrium_right.nii.gz` and
@@ -231,7 +280,7 @@ The scene contains medical image data and may be similar in size to the loaded v
 
 ## Generate maps with your frozen models
 
-1. Use Prepare Mask with the default required heart parts. After the normalized CT, pericardium and seven heart masks load, click Run anomaly detection below the preparation result. For an existing case, open its normalized CT, import its pericardium with Import mask, then use Heart parts & effusion → Import heart masks folder… to select `prepared/<scan>/heartchambers_highres/` (or the folder of masks prepared by script 3b/3c). Expand Anomaly detection in the 2D sidebar.
+1. Use Prepare with the default required heart parts. After the normalized CT, pericardium and seven heart masks load, click the pinned Run anomaly detection button. For an existing case, open its normalized CT, import its pericardium with Import → Pericardium mask, then use Heart parts → Import heart masks… to select `prepared/<scan>/heartchambers_highres/` (or the folder of masks prepared by script 3b/3c). Results contains the generated-map choices.
 2. Select Training Python from your existing training environment, normally `/home/fabianst/.venv/bin/python` or your project `.venv/bin/python`. Keep using `.venv-interface` for the viewer itself.
 3. Select the matching frozen autoencoder and NEW diffusion checkpoint. The default is `data/diffusion_training/combined_mask_conditioned_v1/best.pt` (epoch 160 in the completed run; the epoch is read from the checkpoint, not hard-coded). Old unconditioned checkpoints are rejected. Model and export selections use new saved settings so the previous model is not silently reused.
 4. Select `data/diffusion_inputs/combined_mask_conditioned_v1` as the Conditioned export folder. It must contain the unchanged `conditioned_manifest.json` and `latent_scaling.json`. The frozen AE path is filled from `checkpoint_relative` if its field is empty; an explicitly relocated AE is accepted only when its checksum matches. These metadata verify the exact model pair and scaling; patient inference does not require the training NPZ arrays or original training scans.
@@ -303,10 +352,10 @@ building fails, a text placeholder appears and inference continues normally.
 ## CT + reconstruction error
 
 1. Open NIfTI and select the original prepared normalized CT (the model input).
-2. Click Import error map in the top bar and select its error NIfTI. It overlays the CT in all three slice planes.
+2. Choose Import → Error map and select its error NIfTI. It overlays the CT in all three slice planes, selecting the Error map inspector.
 3. In the left sidebar, adjust the lower error threshold, color maximum, palette, gamma and heatmap opacity. Auto range uses the 75th–99.5th percentiles of positive error values in the selected region; Hotspots uses the 95th–99.9th percentiles. These set only the display range, preserving the imported values.
 4. Select 3D volume and Build / refresh 3D. Use independent CT and heatmap opacity/visibility. Adjust the CT intensity minimum/maximum separately from the error threshold/color maximum. Lower CT opacity helps reveal interior errors. Error color/range and region are shared between 2D and 3D; visibility and opacity are separate.
-5. Enable Clip interior for a combined CT/error cross-section. The cut follows both components. Camera presets, reverse side, surface opacity and mask cropping remain available. Renderer and focus changes require Build / refresh; color, range and opacity update immediately.
+5. In View tools, enable Clip interior for a combined CT/error cross-section. The cut follows both components. Camera presets, reverse side, surface opacity and mask cropping remain available. Renderer and focus changes require Build / refresh; color, range and opacity update immediately.
 
 Build / refresh 3D stays fixed above the scrolling sidebar, so it remains available at every scroll position. In the 3D reconstruction-error settings, Heatmap brightness ranges from 25% to 400% (100% preserves the original palette). It brightens error colors immediately in the volume, cut slice and 3D legend, independently of CT appearance, heatmap opacity and threshold. It changes display colors only; stored error values and the 2D palette stay unchanged.
 
@@ -314,9 +363,9 @@ For normalized inputs, the initial error region is CT foreground (>0), excluding
 
 Crop near mask still limits both 3D components to a padded mask bounding box. To inspect all outside-mask errors, disable Exclude errors outside mask, choose Whole volume in Show errors inside, disable Crop near mask, then Build / refresh 3D. The error exclusion toggle is disabled when no mask is loaded.
 
-Inferno, Magma and Turbo palettes are available. Values at or below the lower threshold, including zero, are transparent; values above the color maximum saturate. Signed error maps display absolute magnitude with a note in the controls. Reconstruction error is displayed as its native scalar units, not HU. Imported maps are displayed as supplied; frozen-model generation is available through the separate Run anomaly detection action. No diagnostic classification is computed.
+Scientific and custom palettes are described above. Values at or below the lower threshold, including zero, are transparent; values above the color maximum saturate. Signed error maps display absolute magnitude with a note in the controls. Reconstruction error is displayed as its native scalar units, not HU. Imported maps are displayed as supplied; frozen-model generation is available through the separate Run anomaly detection action. No diagnostic classification is computed.
 
-Optional: Import reconstruction in the 2D sidebar adds a Reconstruction comparison tab showing original, reconstruction and original + error. Navigation is linked across these three panels, with an axial/coronal/sagittal selector. All use the same CT window and level.
+Optional: Import → Reconstruction (also available in Results) enables Comparison, showing original, reconstruction and original + error. Navigation is linked across these three panels, with an axial/coronal/sagittal selector. All use the same CT window and level.
 
 Scalar NIfTI images must be finite and three-dimensional. Imports are aligned to the CT's physical display grid with linear interpolation when needed, including orientation differences. Non-overlapping images are rejected; partial coverage is reported and uncovered voxels are displayed as zero. This aligns image geometry; it does not register different patients or scans. The import always uses the currently loaded original CT as its reference. Loading a different CT clears the old error, reconstruction and mask. Imported source files are never rewritten.
 
@@ -379,7 +428,7 @@ The scanner effect is decorative; it does not show live segmentation accuracy or
 ## Workspace
 
 - A light application shell surrounds dark medical image panels.
-- The left sidebar groups settings into compact fold-out sections. Click a section's arrow or title to open or close it; closing a section preserves its values and active effects. Unused sections start closed. Importing an error map opens the heatmap section, and importing a 2D mask opens its mask controls. Detailed heatmap controls are inside Color & error range.
+- The pinned Layers list selects one inspector at a time. Imported layers select their controls automatically. Advanced heatmap settings and the 3D View tools retain simple collapsible sections, preserving their active settings when closed.
 - Build / refresh 3D stays pinned above the sidebar while sections scroll. Numeric fields, closed dropdowns and sliders pass mouse-wheel and trackpad scrolling to the surrounding panel, even if focused; edit them by typing, dragging, clicking their arrows or using keyboard arrows. Scrolling directly over the CT images still navigates slices.
 - Numeric inputs trim trailing zeros without reducing their configured precision: 0.01 is shown as 0.01 rather than 0.010000. Typed numeric changes apply on Enter or when leaving the field, allowing a decimal value to be entered completely before the display updates.
 - In each 2D image, hold the right mouse button and drag up/down to zoom around the pointer. Hold the middle mouse button and drag to pan. Scroll still changes the slice. Zoom/pan stays in place while changing slices, display range or overlays; CT, mask and heatmap share the same view transform. Double right-click resets that image, or use CT display → Reset zoom & pan to reset all slice/comparison panels.
@@ -468,6 +517,16 @@ history View/New actions, background discovery/loading, all map choices, timeste
 and AE baseline labels, moved run folders, portable scene metadata, new-case
 reset and unchanged source CT. Existing conditioned-inference numerical/GUI checks
 remain in place; trained checkpoint/CUDA execution is still workstation-only.
+
+Layers/palette redesign verification: real Qt interaction for layer selection and
+view-specific eye controls, editable percent values, wheel-safe controls, exact
+numeric focus/save behavior, custom stop editing/presets, pinned 3D actions, view
+tools, independent per-layer scroll and scene state, shortened titles with original
+filenames retained, and 1440/1024-pixel layouts. Scientific palette parity and real
+VTK volume transfer/cut-slice lookup colors were checked against the same 2D sampler,
+including gamma, reverse colors, low-error opacity and 3D brightness. New scenes and
+old Magma scenes round-trip; invalid gradients are rejected. Source image/error
+values remain unchanged. Trained CUDA inference is not available in this environment.
 
 Holographic waiting-screen verification: real CPU extraction and Qt raster drawing
 of seven synthetic masks, physical-coordinate projection, turntable/scan motion,

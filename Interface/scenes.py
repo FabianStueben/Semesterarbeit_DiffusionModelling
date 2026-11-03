@@ -11,6 +11,7 @@ import numpy as np
 import SimpleITK as sitk
 from PySide6 import QtCore,QtWidgets
 from anatomy_data import PARTS
+from palettes import CMAPS,validate_palette
 
 FORMAT='heart-ct-scene'
 VERSION=1
@@ -116,6 +117,8 @@ def capture(viewer):
                     anomaly_run_metadata=viewer.anomaly_run_metadata,
                     comparison_run_metadata=viewer.comparison_run_metadata,
                     comparison_baseline=viewer.comparison_baseline)
+    document['error_palette']=state.palette_settings()
+    document['inspector']=viewer.inspector.snapshot()
     data=dict(image=sitk.Image(viewer.image),native_image=sitk.Image(viewer.native_image),
               native_mask=sitk.Image(viewer.native_mask) if viewer.native_mask is not None else None,
               mask=np.array(viewer.mask_array,copy=True) if viewer.mask_array is not None else None,
@@ -209,8 +212,19 @@ def validate_document(doc):
         raise ValueError('Invalid display range.')
     if doc.get('tab') not in (0,1,2):raise ValueError('Invalid active scene tab.')
     style=doc.get('error_style',{})
-    if set(style)!=set(STYLE) or style['cmap'] not in ('Inferno','Magma','Turbo') or style['roi'] not in ('Whole volume','CT foreground (>0)','Pericardium mask'):
+    if set(style)!=set(STYLE) or style['cmap'] not in CMAPS or style['roi'] not in ('Whole volume','CT foreground (>0)','Pericardium mask'):
         raise ValueError('Invalid heatmap settings.')
+    if 'error_palette' in doc:
+        palette=validate_palette(doc['error_palette'])
+        if palette['cmap']!=style['cmap']:raise ValueError('Conflicting scene palette settings.')
+    if 'inspector' in doc:
+        view=doc['inspector']
+        if (not isinstance(view,dict) or type(view.get('width')) is not int or not 264<=view['width']<=480
+                or not isinstance(view.get('selected'),dict)
+                or any(k not in ('0','1','2') or v not in ('ct','error','anatomy','mask','tools','results') for k,v in view['selected'].items())
+                or not isinstance(view.get('positions',{}),dict)
+                or any(not isinstance(k,str) or type(v) is not int or not 0<=v<2**31 for k,v in view.get('positions',{}).items())):
+            raise ValueError('Invalid layer inspector settings.')
     if not 0<=style['low']<style['high'] or not .2<=style['gamma']<=5 or not .25<=style['brightness3d']<=4:
         raise ValueError('Invalid heatmap range or contrast.')
     if any(not 0<=style[name]<=1 for name in ('opacity2d','opacity3d')):raise ValueError('Invalid heatmap opacity.')
@@ -362,6 +376,7 @@ def apply(viewer,result):
     if data.get('error') is not None:viewer.set_error_map(data['error'],doc['error_name'],doc.get('error_metadata',{}))
     state=viewer.error_state
     for name in STYLE:setattr(state,name,doc['error_style'][name])
+    for name,value in validate_palette(doc.get('error_palette',{'cmap':doc['error_style']['cmap']})).items():setattr(state,name,value)
     if state.roi=='Pericardium mask' and state.mask is None:state.roi='Whole volume'
     state.refresh_support();state.changed.emit('data')
     restore_controls(viewer,TWO_D,doc['two_d'])
@@ -398,7 +413,9 @@ def apply(viewer,result):
     if window.get('maximized'):viewer.showMaximized()
     viewer.sidebar_positions={index:int(doc['sidebar_positions'].get(str(index),0)) for index in (0,1,2)}
     viewer.sidebar_restoring=True
+    viewer.inspector.restore(doc.get('inspector',{}))
     tab=doc['tab'] if doc['tab']!=2 or viewer.reconstruction is not None else 0
     viewer.tabs.setCurrentIndex(tab);viewer.switch_settings_tab(tab)
+    viewer.sync_case_badge()
     viewer.stack.setCurrentIndex(1)
     viewer.statusBar().showMessage('Scene loaded · data and visualization settings restored')

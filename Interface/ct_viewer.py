@@ -21,6 +21,7 @@ from view3d import VolumeView
 from error_maps import ErrorState, ErrorControls, ScalarLoader
 from processing_preview import ProcessingPreview
 from anomaly_preview import AnomalyPreview
+from layer_inspector import LayerInspector
 from anomaly import AnomalyDialog, AnomalyWorker, AnomalyMapLoader
 from anomaly_runs import anomaly_root,run_summary,HistoryWorker,SavedRunLoader,RunHistoryDialog
 from anatomy import AnatomyState, AnatomyControls, AnatomyLoader
@@ -896,8 +897,13 @@ class Viewer(QtWidgets.QMainWindow):
         self.case_name = ElidedLabel('No volume loaded')
         self.case_name.setObjectName('fileTitle')
         case_row.addWidget(self.case_name,1)
+        self.case_details=QtWidgets.QToolButton();self.case_details.setIcon(icon('info',size=18))
+        self.case_details.setObjectName('smallTool');self.case_details.setToolTip('Scan details and full filename')
+        self.case_details.clicked.connect(self.show_case_details);case_row.addWidget(self.case_details)
+        self.run_badge=label('','chip');self.run_badge.hide();case_row.addWidget(self.run_badge)
         self.case_state = label('CT volume','chip')
         case_row.addWidget(self.case_state)
+        self.case_state.hide()
         content.addLayout(case_row)
         self.info = ElidedLabel('Open a CT to begin.')
         self.info.setObjectName('subtle')
@@ -920,7 +926,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.tabs.addTab(self.volume_view,icon('cube',size=18),'3D volume')
         self.controls_stack.addWidget(self.volume_view.controls_panel)
         self.comparison = ComparisonView(self.error_state,self)
-        self.tabs.addTab(self.comparison,'Reconstruction comparison')
+        self.tabs.addTab(self.comparison,'Comparison')
         self.tabs.setTabEnabled(2,False)
         self.tabs.currentChanged.connect(self.switch_settings_tab)
         self.viewer_stack = QtWidgets.QStackedWidget()
@@ -987,9 +993,22 @@ class Viewer(QtWidgets.QMainWindow):
         self.statusBar().setStyleSheet('QStatusBar {background:white; color:#71829A; font-size:11px; border-top:1px solid #E0E7F0;}')
         self.statusBar().showMessage('Ready')
         self.statusBar().hide()
+        self.inspector=LayerInspector(self,body,sidebar_layout)
         apply_theme(self)
         home.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
         home.setFocus()
+
+    def show_case_details(self):
+        text=self.case_name.full_text+'\n\n'+self.info.full_text
+        if self.source_ct_path:text+='\n\nSource: '+self.source_ct_path
+        if self.case_directory:text+='\nCase folder: '+self.case_directory
+        QtWidgets.QMessageBox.information(self,'Scan details',text)
+
+    def sync_case_badge(self):
+        report=self.anomaly_run_metadata
+        known=isinstance(report.get('noise_level'),int)
+        self.run_badge.setText(f'Diffusion · t{report.get("noise_level")} · epoch {report.get("epoch","—")}' if known else '')
+        self.run_badge.setVisible(known)
 
     def save_current_scene(self):
         if self.scene_path:self.save_scene(self.scene_path)
@@ -1061,6 +1080,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.sidebar_restore_token+=1
         token=self.sidebar_restore_token
         self.controls_stack.setCurrentIndex(1 if index==1 else 0)
+        if hasattr(self,'inspector'):self.inspector.context_changed(index)
         self.volume_view.actions_panel.setVisible(index==1)
         self.controls_stack.updateGeometry()
         # Changing pages and the pinned toolbar generates deferred layout requests.
@@ -1301,6 +1321,7 @@ class Viewer(QtWidgets.QMainWindow):
             self.anomaly_mask_error=''
         except ValueError as exc:self.anomaly_mask_error=str(exc)
         self.anatomy_state.set_layers(arrays)
+        if hasattr(self,'inspector'):self.inspector.select('anatomy')
         self.anatomy_section.set_expanded(bool(arrays))
         self.volume_view.anatomy_section.set_expanded(bool(arrays))
         self.statusBar().showMessage(f'{len(arrays)} colored anatomy layers loaded · Heart parts & effusion settings')
@@ -1410,6 +1431,7 @@ class Viewer(QtWidgets.QMainWindow):
     def anomaly_completed(self,result):
         self.stop_anomaly_preview()
         self.anomaly_run_metadata=result['report']
+        self.sync_case_badge()
         self.anomaly_maps=result['maps']
         self.anomaly_reconstructions=result['reconstructions']
         self.anomaly_map_choice.setCurrentIndex(0)
@@ -1512,6 +1534,7 @@ class Viewer(QtWidgets.QMainWindow):
 
     def set_error_map(self,array,name,metadata):
         self.error_state.set_map(array,name,metadata)
+        if hasattr(self,'inspector'):self.inspector.select('error')
         self.heatmap_section.set_expanded(True)
         self.volume_view.heatmap_section.set_expanded(True)
         self.remove_error.setEnabled(True)
@@ -1573,6 +1596,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.mask_info.setText(name)
         self.center_on_mask()
         self.statusBar().showMessage('Mask loaded • Inspect alignment in all three views')
+        if hasattr(self,'inspector'):self.inspector.select('mask');self.inspector.sync()
 
     def update_mask_style(self, *_):
         self.opacity_label.setText(f'{self.opacity.value()}%')
@@ -1599,6 +1623,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.set_busy(False)
 
     def set_busy(self, busy):
+        self.ui_busy=busy
         self.load_scene_action.setEnabled(not busy)
         self.save_scene_action.setEnabled(not busy and self.image is not None)
         self.save_scene_as_action.setEnabled(not busy and self.image is not None)
@@ -1622,6 +1647,7 @@ class Viewer(QtWidgets.QMainWindow):
              if not self.prepared_input_eligible or self.native_mask is None else self.anomaly_mask_error))
         self.anomaly_button.setToolTip('View saved runs, or start a new run. '+self.anomaly_hint.text())
         self.run_anomaly_after_prepare.setToolTip(self.anomaly_button.toolTip())
+        if hasattr(self,'inspector'):self.inspector.sync()
         for control in (self.show_mask, self.opacity, self.center_mask, self.remove_mask):
             control.setEnabled(not busy and self.mask_array is not None)
 
@@ -1658,6 +1684,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.scene_path=None
         self.source_ct_path=self.case_directory=None
         self.anomaly_run_metadata={};self.comparison_run_metadata={};self.comparison_baseline=False
+        self.run_badge.hide()
         self.comparison.run_info.setText('Noise timestep: unknown · imported reconstruction')
         self.native_image=sitk.Image(native_image if native_image is not None else image)
         self.native_mask=None
@@ -1713,6 +1740,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.stack.setCurrentIndex(1)
         self.statusBar().show()
         self.statusBar().showMessage('Loaded • Radiological display • R/L/A/P/S/I refer to physical orientation')
+        if hasattr(self,'inspector'):self.inspector.select('ct');self.inspector.sync()
 
     def set_preset(self, index):
         level, width = [(40,350),(-600,1500),(400,1800),(0.5,1.0)][index]

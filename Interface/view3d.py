@@ -4,6 +4,7 @@ import numpy as np
 from PySide6 import QtCore, QtWidgets
 from error_maps import ErrorControls, CMAPS, brighten
 from matplotlib import colormaps
+from palettes import sample_palette
 from ui_theme import CompactSpinBox, SafeComboBox, fold, label, field, percentage, icon, SlimSlider
 from anatomy import AnatomyControls
 from anatomy_data import PARTS
@@ -540,7 +541,7 @@ class VolumeView(QtWidgets.QWidget):
         opacity=vtk.vtkPiecewiseFunction()
         low,high=(state.low,state.high) if state is not None else (0.,1.)
         span=max(high-low,1e-8)
-        cmap=colormaps[CMAPS[state.cmap if state is not None else 'Inferno']]
+        cmap=state.sample_colors if state is not None else lambda t:sample_palette('Inferno',t)
         brightness=state.brightness3d if state is not None else 1.
         opacity.AddPoint(0,0)
         opacity.AddPoint(low,0)
@@ -550,7 +551,8 @@ class VolumeView(QtWidgets.QWidget):
             power=t**(state.gamma if state is not None else 1)
             rgb=brighten(cmap(power)[:3],brightness)
             colors.AddRGBPoint(value,*rgb)
-            if i>0:opacity.AddPoint(value,(.025+.325*power)*(state.opacity3d if active else 0))
+            low_alpha=state.low_alpha if state is not None else .15
+            if i>0:opacity.AddPoint(value,((.025/.15)*low_alpha*(1-power)+.35*power)*(state.opacity3d if active else 0))
         prop=self.volume.GetProperty()
         prop.SetColor(1,colors)
         prop.SetScalarOpacity(1,opacity)
@@ -562,7 +564,7 @@ class VolumeView(QtWidgets.QWidget):
                 t=i/255
                 power=t**(state.gamma if state is not None else 1)
                 rgb=brighten(cmap(power)[:3],brightness)
-                alpha=(state.opacity3d*(.15+.85*power) if active and i>0 else 0)
+                alpha=(state.opacity3d*(state.low_alpha+(1-state.low_alpha)*power) if active and i>0 else 0)
                 self.error_lut.SetTableValue(i,*rgb,alpha)
             self.error_lut.SetAboveRangeColor(*brighten(cmap(1.)[:3],brightness),state.opacity3d if active else 0)
             self.error_lut.UseAboveRangeColorOn()
