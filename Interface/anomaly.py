@@ -80,7 +80,7 @@ class AnomalyDialog(QtWidgets.QDialog):
                                  ('Diffusion checkpoint',self.diffusion,'model'),('Conditioned export folder',self.latent_dir,'folder'),
                                  ('Save results under',self.output_root,'folder')]:self.picker(form,title,field,kind)
         self.latent_dir.editingFinished.connect(self.find_ae)
-        form.addRow(label('Conditioned export: data/diffusion_inputs/combined_mask_conditioned_v1, containing '
+        form.addRow(label(f'Default conditioned export: data/diffusion_inputs/{EXPERIMENT}, containing '
                           'conditioned_manifest.json and latent_scaling.json. The frozen autoencoder must match this export. '
                           'Heart masks are taken from the loaded case, independently of overlay visibility.','fieldHint',True))
         advanced=QtWidgets.QVBoxLayout()
@@ -102,8 +102,10 @@ class AnomalyDialog(QtWidgets.QDialog):
         outer.addWidget(buttons)
     @staticmethod
     def setting_key(key):
-        # Never silently reuse old four-channel model/export selections on upgrade.
-        prefix='anomaly_mask_conditioned/' if key in ('autoencoder','diffusion','latent_dir') else 'anomaly/'
+        # Keep model/export selections together per training run. Switching the
+        # default experiment must not silently restore the previous checkpoint
+        # or latent scaling from older QSettings.
+        prefix=f'anomaly_mask_conditioned/{EXPERIMENT}/' if key in ('autoencoder','diffusion','latent_dir') else 'anomaly/'
         return prefix+key
     def picker(self,form,title,field,kind):
         row=QtWidgets.QWidget();layout=QtWidgets.QHBoxLayout(row);layout.setContentsMargins(0,0,0,0)

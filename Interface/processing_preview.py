@@ -75,6 +75,8 @@ class ProcessingPreview(QtWidgets.QWidget):
     def setup_vtk(self):
         if self.widget is not None:
             return
+        from startup import require_vtk_platform
+        require_vtk_platform()
         import vtk
         import vtkmodules.qt
         vtkmodules.qt.PyQtImpl = 'PySide6'

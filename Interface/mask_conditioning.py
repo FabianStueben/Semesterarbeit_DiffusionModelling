@@ -11,7 +11,10 @@ from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
 
-EXPERIMENT = 'combined_mask_conditioned_v1'
+# Default training run. Change only this name to switch both the diffusion
+# checkpoint and its matching conditioned export/scaling folder in the GUI.
+# A checkpoint file can also be selected in the anomaly dialog without editing code.
+EXPERIMENT = 'combined_mask_conditioned_2020_2021_v2'
 STRUCTURES = ('heart_myocardium', 'heart_atrium_left', 'heart_ventricle_left',
               'heart_atrium_right', 'heart_ventricle_right', 'aorta', 'pulmonary_artery')
 PART_KEYS = ('myocardium', 'atrium_left', 'ventricle_left',

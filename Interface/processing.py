@@ -131,10 +131,13 @@ def extract_effusion(segmentation_dir, output_path, reference_path, prepared_pat
 def run_pipeline(source, output_root, executable, device='gpu', cancel=None,
                  report=lambda text: None, stage=lambda text: None, preview=None,
                  extract_pericardial_effusion=False, extract_heartchambers=False,
-                 existing_policy='skip', require_heart_masks=False):
+                 existing_policy='skip', require_heart_masks=False, require_effusion_mask=False):
     if require_heart_masks and not extract_heartchambers:
         raise ValueError('Heart-part masks are required when preparing for anomaly detection. '
                          'Enable heart segmentation or choose preparation/visualization only.')
+    if require_effusion_mask and not extract_pericardial_effusion:
+        raise ValueError('Pericardial effusion masks are required when preparing for anomaly detection. '
+                         'Enable effusion segmentation or choose preparation/visualization only.')
     import fcntl
     import tempfile
     from anatomy_data import (HEART_PARTS, read_binary, mask_path, binary_has_foreground,
@@ -222,6 +225,7 @@ def run_pipeline(source, output_root, executable, device='gpu', cancel=None,
             extract_pericardial_effusion=bool(extract_pericardial_effusion),
             extract_heartchambers=bool(extract_heartchambers), raw_mask=str(raw_mask),
             require_heart_masks=bool(require_heart_masks),
+            require_effusion_mask=bool(require_effusion_mask),
             preprocessing=dict(size=prep.TARGET_SIZE, spacing_mm=prep.TARGET_SPACING,
                 margin_mm=prep.MARGIN_MM, buffer_voxels=prep.BUFFER_VOXELS,
                 hu_min=prep.HU_MIN, hu_max=prep.HU_MAX, orientation='native CT orientation retained'))

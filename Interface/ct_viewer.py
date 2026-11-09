@@ -20,6 +20,7 @@ from processing import run_pipeline, Cancelled
 from view3d import VolumeView
 from error_maps import ErrorState, ErrorControls, ScalarLoader
 from processing_preview import ProcessingPreview
+from preparation_page import PreparationPage
 from anomaly_preview import AnomalyPreview
 from layer_inspector import LayerInspector
 from anomaly import AnomalyDialog, AnomalyWorker, AnomalyMapLoader
@@ -27,9 +28,9 @@ from anomaly_runs import anomaly_root,run_summary,HistoryWorker,SavedRunLoader,R
 from anatomy import AnatomyState, AnatomyControls, AnatomyLoader
 from anatomy_data import align_binary, read_binary, mask_cases
 from mask_conditioning import PART_KEYS, same_grid, validate_heart_images
-from batch_preparation import source_paths, run_batch, SourceQueueDialog, BatchResultsDialog
+from batch_preparation import run_batch, BatchResultsDialog
 import scenes
-from ui_theme import CompactSpinBox, SafeComboBox, fold, icon, label, field, percentage, LaunchCard, ElidedLabel, apply_theme, SlimSlider, AdaptiveStack
+from ui_theme import CompactSpinBox, SafeComboBox, fold, icon, brand_icon, label, field, percentage, LaunchCard, ElidedLabel, apply_theme, SlimSlider, AdaptiveStack
 
 
 def prepare_image(image):
@@ -213,174 +214,6 @@ class PreparedCaseLoader(PipelineWorker):
     def run(self):
         try: self.completed.emit(self.load_result(self.options))
         except Exception as exc: self.failed.emit(str(exc))
-
-
-class PipelineDialog(QtWidgets.QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle('Generate pericardium mask + prepare CT')
-        self.resize(900, 660)
-        self.setMinimumWidth(760)
-        self.settings = QtCore.QSettings('Semesterarbeit', 'HeartCTViewer')
-        self.sources = []
-        form = QtWidgets.QFormLayout(self)
-        form.setContentsMargins(28,28,28,28)
-        form.setHorizontalSpacing(22)
-        form.setVerticalSpacing(12)
-        form.setFieldGrowthPolicy(QtWidgets.QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        form.addRow(label('Prepare pericardium','heading'))
-        explanation = QtWidgets.QLabel(
-            'Select one or several original CT NIfTI files in HU. Scans run sequentially. TotalSegmentator creates the masks; '
-            'preparation then uses your training settings. Original files are preserved.')
-        explanation.setWordWrap(True)
-        form.addRow(explanation)
-        self.source = QtWidgets.QLineEdit()
-        self.source.textEdited.connect(lambda _: self.sources.clear())
-        self.output = QtWidgets.QLineEdit(str(self.settings.value(
-            'output_root', str(Path(__file__).resolve().parents[1] / 'Interface_Results'))))
-        candidates = [shutil.which('TotalSegmentator'),
-                      str(Path(__file__).resolve().parents[1]/'.venv-totalseg/bin/TotalSegmentator'),
-                      str(Path.home()/'.venv/bin/TotalSegmentator'),
-                      str(Path(__file__).resolve().parents[1]/'.venv/bin/TotalSegmentator')]
-        default_exe = next((p for p in candidates if p and Path(p).is_file()), '')
-        self.executable = QtWidgets.QLineEdit(str(self.settings.value('totalseg_executable', default_exe)))
-        self.executable.setToolTip('Only needed when a segmentation task must run. Complete cached results can be reused without it.')
-        self.add_picker(form, 'Raw CT NIfTI', self.source, 'ct')
-        self.add_picker(form, 'TotalSegmentator executable', self.executable, 'exe')
-        self.add_picker(form, 'Save results under', self.output, 'folder')
-        self.device = SafeComboBox()
-        self.device.addItems(['gpu', 'cpu'])
-        form.addRow('Device', self.device)
-        self.existing_policy = SafeComboBox()
-        self.existing_policy.addItem('Skip existing outputs', 'skip')
-        self.existing_policy.addItem('Overwrite existing outputs', 'overwrite')
-        self.existing_policy.setCurrentIndex(0)
-        form.addRow('Existing outputs', self.existing_policy)
-        form.addRow(label('Reuses the case folder and skips completed steps. Overwrite reruns base preparation '
-                          'and the selected segmentation tasks. Original input CT is preserved.', 'fieldHint', True))
-        self.extract_effusion = QtWidgets.QCheckBox('Also extract pericardial effusion')
-        self.extract_effusion.setChecked(self.settings.value('extract_pericardial_effusion', False, type=bool))
-        form.addRow(self.extract_effusion)
-        effusion_hint = label('Saves a separate mask on the original and prepared CT grids. '
-                              'Runs an additional TotalSegmentator task; its model may download on first use.',
-                              'fieldHint', True)
-        form.addRow(effusion_hint)
-        self.prepare_for_anomaly = QtWidgets.QCheckBox('Prepare for anomaly detection · heart masks required')
-        self.prepare_for_anomaly.setChecked(True)
-        self.prepare_for_anomaly.setToolTip('Keeps all seven heart-part masks selected. '
-                                           'Anomaly inference is started separately after preparation.')
-        form.addRow(self.prepare_for_anomaly)
-        self.extract_heart = QtWidgets.QCheckBox('Segment heart parts · high resolution')
-        # Always start ready for the mask-conditioned setup, even if an older
-        # interface saved extract_heartchambers=False in QSettings.
-        self.extract_heart.setChecked(True)
-        self.extract_heart.setToolTip('Required for anomaly detection. Turn off Prepare for anomaly detection '
-                                     'to make this optional for preparation or visualization only.')
-        self.prepare_for_anomaly.toggled.connect(self.update_heart_requirement)
-        self.update_heart_requirement()
-        form.addRow(self.extract_heart)
-        heart_hint = label('Seven colored heart parts, saved on the original and prepared grids. '
-                           'Requires a TotalSegmentator license in the selected environment '
-                           '(free academic license available). First use may download model weights.', 'fieldHint', True)
-        heart_hint.setOpenExternalLinks(True)
-        heart_hint.setTextFormat(QtCore.Qt.TextFormat.RichText)
-        heart_hint.setText(heart_hint.text() + ' <a href="https://backend.totalsegmentator.com/license-academic/">Get academic license</a>')
-        form.addRow(heart_hint)
-        parameters = QtWidgets.QLabel('208³ • 1 mm • 15 mm margin • 3 mm mask buffer • −200 to +150 HU → 0–1')
-        parameters.setWordWrap(True)
-        form.addRow(parameters)
-        self.error = QtWidgets.QLabel('')
-        self.error.setObjectName('error')
-        self.error.setWordWrap(True)
-        form.addRow(self.error)
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.StandardButton.Ok | QtWidgets.QDialogButtonBox.StandardButton.Cancel)
-        self.generate_button = buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
-        self.generate_button.setText('Generate + prepare')
-        buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).setProperty('primary',True)
-        buttons.accepted.connect(self.validate)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
-        # Styled controls are taller than their initial unpolished size hints.
-        # Reserve their full height, including wrapped license information.
-        self.ensurePolished()
-        for row in (self.source.parentWidget(), self.executable.parentWidget(), self.output.parentWidget(), buttons):
-            row.setMinimumHeight(row.sizeHint().height())
-        heart_hint.setMinimumHeight(heart_hint.heightForWidth(700))
-
-    def update_heart_requirement(self, *_):
-        required = self.prepare_for_anomaly.isChecked()
-        if required:
-            self.extract_heart.setChecked(True)
-        self.extract_heart.setEnabled(not required)
-
-    def add_picker(self, form, title, field, kind):
-        row = QtWidgets.QWidget()
-        layout = QtWidgets.QHBoxLayout(row)
-        layout.setContentsMargins(0,0,0,0)
-        layout.addWidget(field)
-        button = QtWidgets.QPushButton('Select scans…' if kind == 'ct' else 'Browse…')
-        if kind == 'ct':
-            button.setToolTip('Select several files with Ctrl/Shift, or use Edit queue to add a folder.')
-        def browse():
-            if kind == 'ct':
-                paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Select raw CT scans',
-                    self.sources[0] if self.sources else field.text(), 'NIfTI (*.nii *.nii.gz)')
-                if paths: self.set_sources(paths)
-                return
-            if kind == 'folder':
-                path = QtWidgets.QFileDialog.getExistingDirectory(self, title, field.text())
-            else:
-                path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                    self, title, field.text(), 'NIfTI (*.nii *.nii.gz)' if kind == 'ct' else 'All files (*)')
-            if path:
-                field.setText(path)
-        button.clicked.connect(browse)
-        layout.addWidget(button)
-        if kind == 'ct':
-            self.queue_button = QtWidgets.QPushButton('Edit queue…')
-            self.queue_button.clicked.connect(self.edit_sources)
-            layout.addWidget(self.queue_button)
-        form.addRow(title, row)
-
-    def set_sources(self, paths):
-        self.sources = list(dict.fromkeys(str(Path(p).expanduser().resolve()) for p in paths))
-        multiple = len(self.sources)>1
-        self.source.setReadOnly(multiple)
-        self.source.setText(f'{len(self.sources)} CT scans selected' if multiple else self.sources[0] if self.sources else '')
-        self.source.setToolTip('\n'.join(self.sources))
-        if hasattr(self, 'generate_button'):
-            self.generate_button.setText(f'Prepare {len(self.sources)} CT scans' if multiple else 'Generate + prepare')
-
-    def edit_sources(self):
-        paths = self.sources or ([self.source.text().strip()] if self.source.text().strip() else [])
-        dialog = SourceQueueDialog(paths, self)
-        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
-            self.set_sources(dialog.selected_sources)
-
-    def validate(self):
-        try:
-            sources = source_paths(self.sources or [self.source.text().strip()])
-            executable = self.executable.text().strip()
-            output = self.output.text().strip()
-            if not output:
-                raise ValueError('Choose a results directory.')
-            if len(sources)>1 and (Path(output).expanduser()/'run.json').is_file():
-                raise ValueError('For several scans, select a common parent results folder, not a single case folder.')
-            self.update_heart_requirement()
-            self.sources = sources
-            self.options = dict(source=sources[0], output_root=output,
-                                executable=executable, device=self.device.currentText(),
-                                extract_pericardial_effusion=self.extract_effusion.isChecked(),
-                                extract_heartchambers=self.extract_heart.isChecked(),
-                                require_heart_masks=self.prepare_for_anomaly.isChecked(),
-                                existing_policy=self.existing_policy.currentData())
-            self.settings.setValue('totalseg_executable', executable)
-            self.settings.setValue('output_root', output)
-            self.settings.setValue('extract_pericardial_effusion', self.extract_effusion.isChecked())
-            self.accept()
-        except ValueError as exc:
-            self.error.setText(str(exc))
 
 
 class SliceView(QtWidgets.QWidget):
@@ -645,7 +478,7 @@ class Viewer(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle('Heart CT')
-        self.setWindowIcon(icon('prepare'))
+        self.setWindowIcon(brand_icon(64))
         self.resize(1440,900)
         self.setMinimumSize(1024,720)
         self.worker = None
@@ -693,7 +526,7 @@ class Viewer(QtWidgets.QMainWindow):
         home = QtWidgets.QWidget()
         home.setObjectName('homePage')
         home_layout = QtWidgets.QVBoxLayout(home)
-        home_layout.setContentsMargins(48,40,48,40)
+        home_layout.setContentsMargins(48,24,48,24)
         self.resume_bar = QtWidgets.QWidget()
         resume_layout = QtWidgets.QHBoxLayout(self.resume_bar)
         resume_layout.setContentsMargins(0,0,0,0)
@@ -707,25 +540,45 @@ class Viewer(QtWidgets.QMainWindow):
         home_layout.addWidget(self.resume_bar)
         self.resume_bar.hide()
         home_layout.addStretch(1)
+        welcome = QtWidgets.QWidget()
+        welcome.setMaximumWidth(1148)
+        welcome_layout = QtWidgets.QVBoxLayout(welcome)
+        welcome_layout.setContentsMargins(0,0,0,0)
+        welcome_layout.setSpacing(0)
+        self.welcome_icon = QtWidgets.QLabel()
+        self.welcome_icon.setObjectName('welcomeIcon')
+        self.welcome_icon.setFixedSize(88,88)
+        self.welcome_icon.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.welcome_icon.setPixmap(brand_icon(88).pixmap(88,88))
+        welcome_layout.addWidget(self.welcome_icon,0,QtCore.Qt.AlignmentFlag.AlignHCenter)
+        welcome_layout.addSpacing(16)
+        self.welcome_title = label('Heart CT','welcomeTitle')
+        self.welcome_title.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        welcome_layout.addWidget(self.welcome_title)
+        welcome_layout.addSpacing(8)
+        self.welcome_subtitle = label('Cardiac CT preparation and anomaly analysis','welcomeSubtitle')
+        self.welcome_subtitle.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        welcome_layout.addWidget(self.welcome_subtitle)
+        welcome_layout.addSpacing(32)
         card_container = QtWidgets.QWidget()
-        card_container.setMaximumWidth(1060)
         cards = QtWidgets.QHBoxLayout(card_container)
-        cards.setSpacing(22)
-        cards.setContentsMargins(0,0,0,0)
+        cards.setSpacing(24)
+        cards.setContentsMargins(8,8,8,20)
         definitions = [
-            ('Open NIfTI','Inspect a CT volume.\nSupports .nii and .nii.gz.','Select volume','nifti','blue',self.choose_nifti),
-            ('Open DICOM','Open a CT series from\na DICOM folder.','Select folder','dicom','teal',self.choose_dicom),
-            ('Prepare Mask','Generate a pericardium mask\nand prepare your CT.','Start preparation','prepare','violet',self.choose_pipeline),
+            ('Open NIfTI','Inspect an existing CT volume.\nSupports .nii and .nii.gz','Select volume','nifti','blue',self.choose_nifti,False),
+            ('Prepare CT & masks','Segment the heart and prepare your CT for anomaly analysis.','Start preparation','prepare_layers','blue',self.choose_pipeline,True),
+            ('Open DICOM','Open a CT series from\na DICOM folder.','Select folder','dicom','teal',self.choose_dicom,False),
         ]
         self.home_cards = []
-        for title,description,action,kind,tone,callback in definitions:
-            card = LaunchCard(title,description,action,kind,tone)
+        for title,description,action,kind,tone,callback,primary in definitions:
+            card = LaunchCard(title,description,action,kind,tone,primary=primary)
             card.clicked.connect(lambda checked=False,fn=callback:self.launch_from_home(fn))
-            cards.addWidget(card)
+            cards.addWidget(card,10 if primary else 8,QtCore.Qt.AlignmentFlag.AlignVCenter)
             self.home_cards.append(card)
+        welcome_layout.addWidget(card_container)
         centered = QtWidgets.QHBoxLayout()
         centered.addStretch(1)
-        centered.addWidget(card_container,8)
+        centered.addWidget(welcome,8)
         centered.addStretch(1)
         home_layout.addLayout(centered)
         home_layout.addStretch(1)
@@ -747,6 +600,9 @@ class Viewer(QtWidgets.QMainWindow):
         self.home_button.clicked.connect(self.go_home)
         head.addWidget(self.home_button)
         head.addSpacing(10)
+        workspace_mark = QtWidgets.QLabel()
+        workspace_mark.setPixmap(brand_icon(28).pixmap(28,28))
+        head.addWidget(workspace_mark)
         head.addWidget(label('Heart CT','brand'))
         head.addStretch(1)
         self.open_nii = QtWidgets.QPushButton('NIfTI')
@@ -834,7 +690,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.mask_section = fold(settings,'Pericardium mask')
         group = self.mask_section.body_layout
         self.import_mask = QtWidgets.QPushButton('Import mask')
-        self.import_mask.setIcon(icon('mask',size=18))
+        self.import_mask.setIcon(icon('pericardium',size=18))
         self.import_mask.setEnabled(False)
         self.import_mask.clicked.connect(self.choose_mask)
         group.addWidget(self.import_mask)
@@ -933,9 +789,9 @@ class Viewer(QtWidgets.QMainWindow):
         self.viewer_stack.addWidget(self.tabs)
         self.processing_preview = ProcessingPreview(self)
         self.processing_preview.warning.connect(self.log_preview_warning)
-        self.viewer_stack.addWidget(self.processing_preview)
         self.anomaly_preview=AnomalyPreview(self)
         self.anomaly_preview.warning.connect(self.log_preview_warning)
+        self.anomaly_preview.progress_presented.connect(self.present_anomaly_progress)
         self.viewer_stack.addWidget(self.anomaly_preview)
         content.addWidget(self.viewer_stack,1)
 
@@ -987,6 +843,26 @@ class Viewer(QtWidgets.QMainWindow):
         processing_layout.addWidget(self.log_box)
         content.addWidget(self.processing_panel)
         self.processing_panel.hide()
+        self.processing_home_layout = content
+        self.preparation_page = None
+        self.preparation_return_index = 0
+        self.preparation_progress_page = QtWidgets.QWidget()
+        self.preparation_progress_page.setObjectName('preparationProgressPage')
+        self.preparation_progress_layout = QtWidgets.QVBoxLayout(self.preparation_progress_page)
+        self.preparation_progress_layout.setContentsMargins(28,18,28,20)
+        preparation_heading = QtWidgets.QHBoxLayout()
+        preparation_mark = QtWidgets.QLabel()
+        preparation_mark.setPixmap(brand_icon(30).pixmap(30,30))
+        preparation_heading.addWidget(preparation_mark)
+        preparation_heading.addWidget(label('Preparing CT & masks','brand'),1)
+        self.preparation_progress_back = QtWidgets.QPushButton('Back to setup')
+        self.preparation_progress_back.setIcon(icon('back',size=18))
+        self.preparation_progress_back.clicked.connect(self.return_to_preparation_setup)
+        self.preparation_progress_back.hide()
+        preparation_heading.addWidget(self.preparation_progress_back)
+        self.preparation_progress_layout.addLayout(preparation_heading)
+        self.preparation_progress_layout.addWidget(self.processing_preview,1)
+        self.stack.addWidget(self.preparation_progress_page)
         self.preset.currentIndexChanged.connect(self.set_preset)
         self.level.valueChanged.connect(self.update_window)
         self.width.valueChanged.connect(self.update_window)
@@ -1106,11 +982,9 @@ class Viewer(QtWidgets.QMainWindow):
 
     def launch_from_home(self, action):
         previous_worker = self.worker
-        self.stack.setCurrentIndex(1)
-        self.statusBar().show()
         action()
         # Cancelling a picker brings the user back to the uncluttered start screen.
-        if self.worker is previous_worker:
+        if self.worker is previous_worker and self.stack.currentIndex()==1:
             self.go_home()
 
     def go_home(self):
@@ -1132,8 +1006,19 @@ class Viewer(QtWidgets.QMainWindow):
     def log_preview_warning(self,text):
         self.log_box.appendPlainText(text)
 
-    def stop_processing_preview(self):
+    def restore_processing_panel(self):
+        if self.processing_panel.parentWidget() is self.preparation_progress_page:
+            self.processing_home_layout.addWidget(self.processing_panel)
+            self.processing_panel.show()
+        self.run_anomaly_after_prepare.show(); self.result_info.show()
+
+    def stop_processing_preview(self, return_to_viewer=True):
         self.processing_preview.stop()
+        if not return_to_viewer and self.stack.currentWidget() is self.preparation_progress_page:
+            self.preparation_progress_back.show()
+            self.processing_preview.wait_label.setText('Preparation stopped. See the status and log below.')
+            return
+        self.restore_processing_panel()
         self.viewer_stack.setCurrentIndex(0)
         self.sidebar.show()
         if self.image is not None:
@@ -1147,10 +1032,28 @@ class Viewer(QtWidgets.QMainWindow):
             self.case_state.setText('CT volume')
 
     def choose_pipeline(self):
-        dialog = PipelineDialog(self)
-        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            return
-        sources = dialog.sources or [dialog.options['source']]
+        if self.worker is not None and self.worker.isRunning():return
+        if self.preparation_page is None:
+            self.preparation_page = PreparationPage(self)
+            self.preparation_page.back_requested.connect(self.leave_preparation_setup)
+            self.preparation_page.start_requested.connect(self.start_pipeline)
+            self.stack.addWidget(self.preparation_page)
+        if self.stack.currentWidget() is not self.preparation_page:
+            self.preparation_return_index = 0 if self.stack.currentIndex()==0 else 1
+        self.stack.setCurrentWidget(self.preparation_page); self.statusBar().hide()
+
+    def leave_preparation_setup(self):
+        if self.worker is not None and self.worker.isRunning():return
+        self.stack.setCurrentIndex(self.preparation_return_index)
+        self.statusBar().setVisible(self.preparation_return_index==1)
+
+    def return_to_preparation_setup(self):
+        if self.worker is not None and self.worker.isRunning():return
+        self.stop_processing_preview()
+        self.stack.setCurrentWidget(self.preparation_page); self.statusBar().hide()
+
+    def start_pipeline(self,options,sources):
+        if self.worker is not None and self.worker.isRunning():return
         batch = len(sources)>1
         self.show_batch_button.setVisible(batch)
         if batch:
@@ -1158,24 +1061,27 @@ class Viewer(QtWidgets.QMainWindow):
             self.batch_dialog = BatchResultsDialog(sources, self)
             self.batch_dialog.open_case.connect(self.open_batch_case)
         self.processing_panel.show()
+        self.preparation_progress_layout.addWidget(self.processing_panel)
+        self.processing_panel.show(); self.run_anomaly_after_prepare.hide(); self.result_info.hide()
+        self.preparation_progress_back.hide()
+        self.stack.setCurrentWidget(self.preparation_progress_page); self.statusBar().hide()
         self.log_box.clear()
         self.log_toggle.setChecked(False)
         self.current_results_dir = None
         self.open_results_button.setEnabled(False)
         self.result_info.setText('')
-        self.viewer_stack.setCurrentIndex(1)
         self.sidebar.hide()
         self._prior_case_info = self.info.full_text
         self.info.setText('Original CT · −100 to 200 HU preview · automatic Z-axis rotation')
-        self.case_name.setText(f'Preparing {len(sources)} CT scans' if batch else Path(dialog.options['source']).name)
+        self.case_name.setText(f'Preparing {len(sources)} CT scans' if batch else Path(options['source']).name)
         self.case_state.setText('Preparing')
         self.processing_preview.begin()
         self.progress_bar.setRange(0,len(sources) if batch else 0)
         self.progress_bar.setValue(0)
         self.cancel_process.setEnabled(True)
         self.set_busy(True)
-        self.worker = (BatchPipelineWorker(dialog.options, sources, parent=self) if batch
-                       else PipelineWorker(dialog.options, parent=self))
+        self.worker = (BatchPipelineWorker(options, sources, parent=self) if batch
+                       else PipelineWorker(options, parent=self))
         self.worker.progress.connect(self.set_process_stage)
         self.worker.preview_ready.connect(self.processing_preview.set_data)
         self.worker.log.connect(self.log_box.appendPlainText)
@@ -1203,7 +1109,7 @@ class Viewer(QtWidgets.QMainWindow):
 
     def batch_completed(self, report, payload):
         if payload is not None: self.pipeline_completed(payload)
-        else: self.stop_processing_preview()
+        else: self.stop_processing_preview(return_to_viewer=False)
         self.batch_dialog.finish(report)
         self.progress_bar.setRange(0,len(report['cases']))
         self.progress_bar.setValue(sum(r['status'] not in ('pending','running','not_started') for r in report['cases']))
@@ -1327,7 +1233,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f'{len(arrays)} colored anatomy layers loaded · Heart parts & effusion settings')
 
     def pipeline_failed(self, message):
-        self.stop_processing_preview()
+        self.stop_processing_preview(return_to_viewer=False)
         self.log_toggle.setChecked(True)
         self.log_box.appendPlainText('ERROR: ' + message)
         self.set_process_stage('Processing failed — see log')
@@ -1336,7 +1242,7 @@ class Viewer(QtWidgets.QMainWindow):
         QtWidgets.QMessageBox.critical(self, 'Processing failed', message)
 
     def pipeline_cancelled(self, message):
-        self.stop_processing_preview()
+        self.stop_processing_preview(return_to_viewer=False)
         self.log_box.appendPlainText(message)
         self.set_process_stage('Cancelled — partial results retained')
         self.progress_bar.setRange(0,1)
@@ -1415,12 +1321,14 @@ class Viewer(QtWidgets.QMainWindow):
 
     def anomaly_progress(self,payload):
         self.anomaly_preview.update_progress(payload)
+
+    def present_anomaly_progress(self,payload):
         stage=str(payload.get('stage','Running anomaly inference'))
-        self.process_status.setText(stage)
-        self.statusBar().showMessage(stage)
+        if self.process_status.text()!=stage:self.process_status.setText(stage)
+        if self.statusBar().currentMessage()!=stage:self.statusBar().showMessage(stage)
         total=int(payload.get('total',0))
-        self.progress_bar.setRange(0,max(0,total))
-        if total:self.progress_bar.setValue(int(payload.get('done',0)))
+        if self.progress_bar.maximum()!=max(0,total):self.progress_bar.setRange(0,max(0,total))
+        if total and self.progress_bar.value()!=int(payload.get('done',0)):self.progress_bar.setValue(int(payload.get('done',0)))
 
     def stop_anomaly_preview(self):
         if not self.anomaly_preview.active:return
@@ -1677,6 +1585,8 @@ class Viewer(QtWidgets.QMainWindow):
         if self.worker.path and Path(self.worker.path).is_file():self.source_ct_path=str(Path(self.worker.path).resolve())
 
     def set_volume(self, image, array, name, native_image=None):
+        if self.stack.currentWidget() is self.preparation_progress_page:self.stop_processing_preview()
+        else:self.restore_processing_panel()
         self.stop_anomaly_preview()
         if self.scene_cache is not None:
             self.scene_cache.cleanup()

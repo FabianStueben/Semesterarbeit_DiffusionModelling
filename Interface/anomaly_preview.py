@@ -4,6 +4,7 @@ The scan effect is decorative. Only inference events advance run progress.
 No OpenGL window, torch import, or change to model inputs is involved.
 """
 import math
+import threading
 import time
 import numpy as np
 import SimpleITK as sitk
@@ -66,11 +67,13 @@ class MeshWorker(QtCore.QThread):
         finally:self.images={}
 
 
-class HeartCanvas(QtWidgets.QWidget):
-    def __init__(self,parent=None):
-        super().__init__(parent);self.mesh=None;self.angle=.4;self.sweep=0.;self.message='Building heart preview…'
-        self.setMinimumSize(180,150)
-        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,QtWidgets.QSizePolicy.Policy.Expanding)
+class HeartPainter:
+    """Rasterize into a worker-owned QImage, never a QWidget or QPixmap."""
+    def __init__(self,mesh,size,angle,sweep):
+        self.mesh=mesh;self.size=size;self.angle=angle;self.sweep=sweep
+    def width(self):return self.size[0]
+    def height(self):return self.size[1]
+    def rect(self):return QtCore.QRect(0,0,*self.size)
     def project(self,points):
         c,s=math.cos(self.angle),math.sin(self.angle)
         rotation=np.array(((c,-s,0),(s,c,0),(0,0,1)))
@@ -84,14 +87,11 @@ class HeartCanvas(QtWidgets.QWidget):
                          self.height()*.49-vertical*scale*perspective),axis=-1),depth
     @staticmethod
     def polygon(points):return QtGui.QPolygonF([QtCore.QPointF(float(x),float(y)) for x,y in points])
-    def paintEvent(self,event):
-        p=QtGui.QPainter(self);p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    def paint(self,p):
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
         background=QtGui.QLinearGradient(0,0,self.width(),self.height())
         background.setColorAt(0,QtGui.QColor('#101E35'));background.setColorAt(1,QtGui.QColor('#071221'))
         p.setPen(QtCore.Qt.PenStyle.NoPen);p.setBrush(background);p.drawRoundedRect(self.rect(),12,12)
-        if self.mesh is None:
-            p.setPen(QtGui.QColor('#ABC3DF'));p.drawText(self.rect().adjusted(12,12,-12,-12),QtCore.Qt.AlignmentFlag.AlignCenter|QtCore.Qt.TextFlag.TextWordWrap,self.message)
-            return
         # Floor halo and scan grid are deliberately independent of inference.
         theta=np.linspace(0,2*math.pi,65)
         for radius,alpha in ((.85,65),(1.,22)):
@@ -131,8 +131,82 @@ class HeartCanvas(QtWidgets.QWidget):
         p.setPen(QtGui.QColor('#91ADC9'));p.drawText(self.rect().adjusted(8,0,-8,-9),QtCore.Qt.AlignmentFlag.AlignBottom|QtCore.Qt.AlignmentFlag.AlignHCenter,'Input heart masks · illustrative scan effect')
 
 
+class FrameWorker(QtCore.QThread):
+    ready=QtCore.Signal(object,int)
+    failed=QtCore.Signal(str,int)
+    def __init__(self,mesh,generation,parent=None):
+        super().__init__(parent);self.mesh=mesh;self.generation=generation
+        self.condition=threading.Condition();self.pending=None
+    def submit(self,size,angle,sweep):
+        # One latest request replaces any pending one; slow frames cannot build
+        # an ever-growing render queue while inference uses the CPU/GPU.
+        with self.condition:
+            self.pending=(size,angle,sweep);self.condition.notify()
+    def shutdown(self):
+        self.requestInterruption()
+        with self.condition:self.pending=None;self.condition.notify()
+    def run(self):
+        try:
+            while not self.isInterruptionRequested():
+                with self.condition:
+                    while self.pending is None and not self.isInterruptionRequested():self.condition.wait()
+                    if self.isInterruptionRequested():break
+                    size,angle,sweep=self.pending;self.pending=None
+                image=QtGui.QImage(*size,QtGui.QImage.Format.Format_ARGB32_Premultiplied)
+                image.fill(QtCore.Qt.GlobalColor.transparent)
+                painter=QtGui.QPainter(image)
+                try:HeartPainter(self.mesh,size,angle,sweep).paint(painter)
+                finally:painter.end()
+                if not self.isInterruptionRequested():self.ready.emit(image,self.generation)
+        except Exception as exc:
+            if not self.isInterruptionRequested():self.failed.emit(str(exc),self.generation)
+        finally:self.mesh=None
+
+
+class HeartCanvas(QtWidgets.QWidget):
+    failed=QtCore.Signal(str)
+    def __init__(self,parent=None):
+        super().__init__(parent);self.mesh=None;self.angle=.4;self.sweep=0.;self.message='Building heart preview…'
+        self.image=None;self.worker=None;self.workers=set();self.generation=0
+        self.setMinimumSize(180,150)
+        self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,QtWidgets.QSizePolicy.Policy.Expanding)
+    def set_mesh(self,mesh):
+        self.stop_frames();self.mesh=mesh
+        worker=FrameWorker(mesh,self.generation,self);self.worker=worker;self.workers.add(worker)
+        worker.ready.connect(self.accept_frame);worker.failed.connect(self.frame_failed)
+        def finished():
+            self.workers.discard(worker);worker.deleteLater()
+        worker.finished.connect(finished);worker.start(QtCore.QThread.Priority.LowPriority);self.request_frame()
+    def request_frame(self):
+        if self.worker is None or not self.isVisible():return
+        # Bound raster work independently of the desktop/window resolution.
+        ratio=min(1.,800/max(self.width(),1),600/max(self.height(),1))
+        size=(max(1,int(self.width()*ratio)),max(1,int(self.height()*ratio)))
+        self.worker.submit(size,self.angle,self.sweep)
+    def accept_frame(self,image,generation):
+        if generation==self.generation and self.mesh is not None:self.image=image;self.update()
+    def frame_failed(self,message,generation):
+        if generation==self.generation:self.failed.emit(message)
+    def stop_frames(self,wait=False):
+        self.generation+=1;self.worker=None;self.mesh=None;self.image=None
+        for worker in list(self.workers):
+            worker.shutdown()
+            if wait:worker.wait()
+    def paintEvent(self,event):
+        # Expensive triangle sorting, intersections and rasterization happen in
+        # FrameWorker. The UI thread only presents the latest completed image.
+        p=QtGui.QPainter(self)
+        if self.image is not None:
+            p.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
+            p.drawImage(self.rect(),self.image);return
+        p.fillRect(self.rect(),QtGui.QColor('#101E35'))
+        p.setPen(QtGui.QColor('#ABC3DF'))
+        p.drawText(self.rect().adjusted(12,12,-12,-12),QtCore.Qt.AlignmentFlag.AlignCenter|QtCore.Qt.TextFlag.TextWordWrap,self.message)
+
+
 class AnomalyPreview(QtWidgets.QWidget):
     warning=QtCore.Signal(str)
+    progress_presented=QtCore.Signal(object)
     def __init__(self,parent=None):
         super().__init__(parent);self.active=False;self.builders=set();self.generation=0
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,QtWidgets.QSizePolicy.Policy.Ignored)
@@ -156,6 +230,7 @@ class AnomalyPreview(QtWidgets.QWidget):
         content.addWidget(label('Denoising the CT latent representation','subtle'))
         hero=QtWidgets.QHBoxLayout();hero.setSpacing(10);content.addLayout(hero,1)
         self.canvas=HeartCanvas();hero.addWidget(self.canvas,1)
+        self.canvas.failed.connect(lambda message:self.preview_failed(message,self.generation))
         metrics=QtWidgets.QVBoxLayout();metrics.setSpacing(8);hero.addLayout(metrics)
         self.metrics={}
         for key,title in (('timestep','Current timestep'),('seed','Reconstruction seed'),('elapsed','Elapsed time')):
@@ -163,10 +238,13 @@ class AnomalyPreview(QtWidgets.QWidget):
             card.setStyleSheet('QFrame {background:#14253D; border:1px solid #2D4564; border-radius:12px;} QLabel {border:0; background:transparent; color:#D3E6FF;}')
             box=QtWidgets.QVBoxLayout(card);box.setContentsMargins(14,12,14,12);box.addWidget(label(title,'fieldHint',True))
             value=label('—');value.setStyleSheet('font-size:24px; font-weight:700; color:#F1F7FF; border:0; background:transparent;')
+            value.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
             box.addWidget(value);self.metrics[key]=value;metrics.addWidget(card,1)
         progress_row=QtWidgets.QHBoxLayout()
         self.progress_caption=label('Denoising progress','fieldLabel')
         self.percent=label('—','fieldLabel');progress_row.addWidget(self.progress_caption,1);progress_row.addWidget(self.percent)
+        self.percent.setFont(QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.SystemFont.FixedFont))
+        self.percent.setMinimumWidth(62);self.percent.setAlignment(QtCore.Qt.AlignmentFlag.AlignRight|QtCore.Qt.AlignmentFlag.AlignVCenter)
         content.addLayout(progress_row)
         self.progress=QtWidgets.QProgressBar();self.progress.setTextVisible(False);self.progress.setFixedHeight(6);self.progress.setRange(0,0)
         content.addWidget(self.progress)
@@ -178,20 +256,28 @@ class AnomalyPreview(QtWidgets.QWidget):
         self.stage=label('Checking inputs…','fieldHint',True);self.stage.setParent(self);self.stage.hide()
         self.stages=label('Inputs checked  →  CT encoded  →  Denoising  →  Saving maps','fieldHint',True)
         content.addWidget(self.stages)
-        self.timer=QtCore.QTimer(self);self.timer.setInterval(100);self.timer.timeout.connect(self.tick)
+        self.pending_progress=None;self.last_presented=0.;self.last_frame=0.
+        self.target_fraction=self.display_fraction=0.;self.confirmed_done=self.confirmed_total=0
+        self.chip_styles={}
+        self.timer=QtCore.QTimer(self);self.timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
+        self.timer.setInterval(33);self.timer.timeout.connect(self.tick)
 
     def begin(self,images,options):
         self.stop();self.generation+=1;generation=self.generation;self.active=True
         self.level=int(options['noise_level']);self.seeds=list(options['seeds']);self.current_seed=0
         self.phase='inputs';self.done_seeds=set();self.started=self.last_tick=time.monotonic()
+        self.pending_progress=None;self.last_presented=self.last_frame=0.
+        self.target_fraction=self.display_fraction=0.;self.confirmed_done=self.confirmed_total=0
         self.canvas.mesh=None;self.canvas.message='Building your heart preview…';self.canvas.angle=.4;self.canvas.sweep=0.
         self.hide_button.setChecked(False)
         for key,value in dict(level=self.level,seeds=', '.join(map(str,self.seeds[:3]))+(' …' if len(self.seeds)>3 else ''),masks='7 of 7',epoch='Checking…').items():self.summary[key].setText(str(value))
         self.summary['seeds'].setToolTip(', '.join(map(str,self.seeds)))
         self.metrics['timestep'].setText(f'— / {self.level}');self.metrics['seed'].setText(f'— of {len(self.seeds)}')
         self.metrics['elapsed'].setText('00:00');self.progress.setRange(0,0)
+        self.progress_caption.setText('Denoising progress')
         self.percent.setText('—')
         self.update_progress(dict(stage='Checking prepared inputs…',phase='inputs'))
+        self.flush_progress()
         self.timer.start()
         try:builder=MeshWorker(images,self)
         except Exception as exc:self.preview_failed(str(exc),generation);return
@@ -203,11 +289,12 @@ class AnomalyPreview(QtWidgets.QWidget):
         builder.finished.connect(finished);builder.start()
 
     def mesh_ready(self,payload,generation):
-        if self.active and generation==self.generation:self.canvas.mesh=payload;self.canvas.update()
+        if self.active and generation==self.generation:self.canvas.set_mesh(payload)
 
     def preview_failed(self,message,generation):
         if not self.active or generation!=self.generation:return
-        self.canvas.message='Heart preview unavailable.\nAnomaly detection continues.';self.canvas.mesh=None;self.canvas.update()
+        self.canvas.stop_frames()
+        self.canvas.message='Heart preview unavailable.\nAnomaly detection continues.';self.canvas.update()
         self.warning.emit('Holographic preview unavailable: '+message)
 
     def toggle_animation(self,hidden):
@@ -216,41 +303,73 @@ class AnomalyPreview(QtWidgets.QWidget):
 
     def update_progress(self,payload):
         if not self.active:return
+        # Inference logs may deliver several updates together. Retain the newest
+        # fields and every completed seed, then update UI at a bounded cadence.
+        if payload.get('phase')=='seed_complete':
+            index=int(payload.get('seed_index',(self.pending_progress or {}).get('seed_index',self.current_seed)))
+            if index>0:self.done_seeds.add(index-1)
+        if self.pending_progress is None:self.pending_progress={}
+        self.pending_progress.update(payload)
+
+    @staticmethod
+    def set_text(widget,text):
+        if widget.text()!=text:widget.setText(text)
+
+    def flush_progress(self):
+        if not self.active or self.pending_progress is None:return
+        payload=self.pending_progress;self.pending_progress=None;self.last_presented=time.monotonic()
         self.phase=payload.get('phase',self.phase)
-        self.stage.setText(str(payload.get('stage','Running anomaly detection…')))
-        if 'epoch' in payload:self.summary['epoch'].setText(str(payload['epoch']))
+        self.set_text(self.stage,str(payload.get('stage','Running anomaly detection…')))
+        if 'epoch' in payload:self.set_text(self.summary['epoch'],str(payload['epoch']))
         if 'seed_index' in payload:
             self.current_seed=int(payload['seed_index'])
-            self.metrics['seed'].setText(f'{self.current_seed} of {len(self.seeds)}')
-        if 'timestep' in payload:self.metrics['timestep'].setText(f'{int(payload["timestep"])} / {self.level}')
-        if self.phase=='seed_complete':self.done_seeds.add(self.current_seed-1)
+            self.set_text(self.metrics['seed'],f'{self.current_seed} of {len(self.seeds)}')
+        if 'timestep' in payload:self.set_text(self.metrics['timestep'],f'{int(payload["timestep"])} / {self.level}')
         total=int(payload.get('total',0));done=int(payload.get('done',0))
         if total>0:
-            self.progress.setRange(0,total);self.progress.setValue(min(max(0,done),total))
-            self.percent.setText(f'{int(100*min(max(done,0),total)/total)}%')
+            self.confirmed_total=total;self.confirmed_done=max(self.confirmed_done,min(max(0,done),total))
+            self.target_fraction=max(self.target_fraction,self.confirmed_done/total)
+            if self.progress.maximum()!=10000:self.progress.setRange(0,10000)
+            self.set_text(self.progress_caption,f'Denoising progress · {self.confirmed_done:,} / {total:,} steps')
         active=max(0,self.current_seed-1);start=max(0,min(active-1,len(self.seeds)-3))
         for offset,chip in enumerate(self.chips):
-            index=start+offset;chip.setVisible(index<len(self.seeds))
+            index=start+offset
+            visible=index<len(self.seeds)
+            if chip.isHidden()==visible:chip.setVisible(visible)
             if index>=len(self.seeds):continue
             complete=index in self.done_seeds
             current=index==active and self.current_seed>0 and not complete
             state='Complete' if complete else ('Decoding' if self.phase=='decoding' else 'Denoising') if current else 'Queued'
-            chip.setText(f'Seed {self.seeds[index]} · {state}')
+            self.set_text(chip,f'Seed {self.seeds[index]} · {state}')
             bg,fg=('#E5F4EB','#19844B') if complete else ('#2E63EF','white') if current else ('#EDF2FA','#71839C')
-            chip.setStyleSheet(f'background:{bg}; color:{fg}; border-radius:8px; padding:8px;')
+            if self.chip_styles.get(offset)!=(bg,fg):
+                chip.setStyleSheet(f'background:{bg}; color:{fg}; border-radius:8px; padding:8px;')
+                self.chip_styles[offset]=(bg,fg)
         phase_index={'inputs':0,'models':1,'encoding':1,'baseline':1,'denoising':2,'decoding':2,'seed_complete':2,'saving':3,'complete':4}.get(self.phase,0)
         names=('Inputs checked','CT encoded','Denoising','Saving maps')
-        self.stages.setText('  →  '.join(('✓ ' if i<phase_index else '● ' if i==phase_index else '')+name for i,name in enumerate(names)))
+        self.set_text(self.stages,'  →  '.join(('✓ ' if i<phase_index else '● ' if i==phase_index else '')+name for i,name in enumerate(names)))
+        self.progress_presented.emit(payload)
 
     def tick(self):
         if not self.active:return
-        now=time.monotonic();elapsed=int(now-self.started);delta=min(now-self.last_tick,.25);self.last_tick=now
-        self.metrics['elapsed'].setText(f'{elapsed//60:02d}:{elapsed%60:02d}')
+        now=time.monotonic();elapsed=max(0.,now-self.started);delta=max(0.,now-self.last_tick);self.last_tick=now
+        self.set_text(self.metrics['elapsed'],f'{int(elapsed)//60:02d}:{int(elapsed)%60:02d}')
+        if now-self.last_presented>=.125:self.flush_progress()
+        if self.confirmed_total:
+            # Ease only toward completed, reported work. Never estimate future
+            # iterations or invent timesteps during encoding/decoding/saving.
+            self.display_fraction=min(self.target_fraction,self.target_fraction-(self.target_fraction-self.display_fraction)*math.exp(-delta/.14))
+            if self.target_fraction-self.display_fraction<.00005:self.display_fraction=self.target_fraction
+            value=int(self.display_fraction*10000)
+            if self.progress.value()!=value:self.progress.setValue(value)
+            tenths=min(1000 if self.confirmed_done==self.confirmed_total else 999,int(self.display_fraction*1000))
+            self.set_text(self.percent,f'{tenths/10:.1f}%')
         if self.isVisible() and self.canvas.isVisible():
-            self.canvas.angle+=delta*.18;self.canvas.sweep+=delta*1.05;self.canvas.update()
+            self.canvas.angle=.4+elapsed*.18;self.canvas.sweep=elapsed*1.05
+            if now-self.last_frame>=.05:self.canvas.request_frame();self.last_frame=now
 
     def stop(self,wait=False):
-        self.active=False;self.timer.stop();self.canvas.mesh=None
+        self.active=False;self.timer.stop();self.pending_progress=None;self.canvas.stop_frames(wait)
         for builder in list(self.builders):
             builder.requestInterruption()
             if wait:builder.wait()

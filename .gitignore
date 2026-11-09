@@ -9,7 +9,7 @@
 /Semi_Healthy_Images/
 /Semi_Healthy_Prepared/
 /Pathological_Prepared/
-
+/Pathological/
 # Python virtual environments
 .venv/
 venv/

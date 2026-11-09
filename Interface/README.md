@@ -10,6 +10,43 @@ Replace the files inside Interface when prompted. Keep your existing Interface/q
 
 The interface needs no new packages. Model inference uses your existing CUDA training Python environment with PyTorch, monai-generative, SimpleITK and NumPy; these do not need to be installed in .venv-interface.
 
+## Preparation setup
+
+The application uses the approved white anatomical-heart mark with a red anomaly
+hotspot on a blue rounded tile, on Home, window branding and workspace/preparation
+headers. The bundled image asset requires no new package. Pericardium has its own
+vector icon: a gray heart inside a larger red heart outline, with no ECG trace.
+It appears in preparation, the layer list and pericardium import controls.
+
+Prepare CT & masks opens its own full page in the main window. It does not open a
+modal over the CT viewer. Scans & destination contains a NIfTI drop area, Select
+scans, a removable scan list, Edit queue, output location and Reuse/Overwrite
+controls. Advanced settings contains the TotalSegmentator executable, GPU/CPU and
+license information. The Start preparation action/count stays pinned while the
+body scrolls on smaller windows. Back returns to Home or the previous viewer,
+retaining the loaded case and the setup draft.
+
+Heart structures uses a four-part heart outline with curved separations, retaining
+the same 2D line style. Heart structures and Pericardial effusion each have exactly
+one Prepare for anomaly detection checkbox, both selected by default. Each box
+directly includes or skips its segmentation task: clear heart structures to skip
+all seven heart masks, or clear effusion to skip its extraction/alignment. The other
+selection is unchanged. Unchecked sections show Not selected; no additional
+inclusion checkbox appears. The pipeline rejects requests that mark a mask
+required but disable its extraction.
+Empty effusion predictions remain valid and are saved on both grids. Missing
+masks are generated while validated CT/pericardium/heart outputs are reused.
+
+Start opens a separate processing page containing the preview, progress, log and
+cancel controls. The workspace appears when the prepared result loads. Errors or
+cancellation keep the processing page/log available with Back to setup; successful
+batch cases remain available through Batch queue / results.
+
+This patch prepares effusion data for the upcoming model. The current inference
+model still uses the existing seven heart-mask channels; it is not silently
+changed into the future effusion-conditioned model. Native effusion masks and
+scene data remain available for visualization and subsequent integration.
+
 ## Layers and inspector
 
 The workspace now follows the Layers + inspector design. The four pinned rows are
@@ -61,16 +98,16 @@ values and anomaly calculations do not change.
 
 ## Prepare multiple CT scans
 
-1. Open **Prepare Mask** and click **Select scans…**. Select several original CT
-   NIfTI files with Ctrl/Shift. The source field shows how many scans are selected.
+1. Open **Prepare CT & masks** and click **Select scans…**. Select several original CT
+   NIfTI files with Ctrl/Shift, or drag them into the drop area. The list shows the selected scans.
 2. Use **Edit queue…** to review full paths, add more files, add all NIfTI files
    directly in a folder, or remove selected entries. Folder addition is not recursive;
    review the queue and remove masks, reconstructions and already prepared scans.
    Duplicate paths are removed. Different scans with the same filename are rejected
    before processing; rename them to distinct case names first.
 3. Choose a common parent results directory and the usual GPU/CPU, Skip/Overwrite,
-   required heart-mask and optional effusion settings. These settings apply to each
-   scan. Click **Prepare N CT scans**. A single selected scan keeps the original
+   required heart/effusion-mask settings. These settings apply to each
+   scan. Click **Start preparation · N scans**. A single selected scan keeps the original
    single-case workflow.
 4. Cases run sequentially, with one TotalSegmentator process at a time in this queue.
    The progress bar counts finished cases; the case name and log identify the active
@@ -139,7 +176,7 @@ cavity-only mask saving/recovery, seven heart-part outputs and recoverable empty
 errors. Segmentation itself is simulated; validation, NIfTI saving, resampling and
 Qt worker loading use the real application code.
 
-In Prepare Mask, **Existing outputs** offers two modes:
+In Prepare CT & masks, **Existing outputs** offers two modes:
 
 - **Skip existing outputs** (default): reuse completed preparation and segmentation
   steps. For example, if the CT and pericardium already exist and you now select
@@ -182,16 +219,13 @@ folder at a time.
 
 ## Prepare and inspect heart parts
 
-1. Open **Prepare Mask** and select an original CT NIfTI in HU as usual.
-2. **Prepare for anomaly detection · heart masks required** is checked by default,
-   and **Segment heart parts · high resolution** is checked and locked on. This runs TotalSegmentator's
-   `heartchambers_highres` task in the selected TotalSegmentator environment. The
-   requirement resets to enabled whenever the preparation dialog opens, including
-   after upgrading from an older version that remembered heart segmentation as off.
-   For preparation/visualization only, turn off **Prepare for anomaly detection**;
-   heart segmentation then becomes deselectable. Turning anomaly preparation back
-   on automatically selects and locks it again. This prepares the required masks;
-   it does not automatically start anomaly inference. Effusion extraction remains independent.
+1. Open **Prepare CT & masks** and select an original CT NIfTI in HU as usual.
+2. Both mask sections have their own **Prepare for anomaly detection** checkbox,
+   checked by default. Heart structures runs `heartchambers_highres`; effusion
+   runs `pleural_pericard_effusion`. Clear the effusion checkbox to leave out that
+   task without affecting required heart masks. Clearing the heart checkbox
+   directly skips all seven heart masks; no second inclusion control appears.
+   Inference is started separately.
 3. This task needs a TotalSegmentator license configured in that environment.
    Free academic licenses are available at https://backend.totalsegmentator.com/license-academic/.
    Follow the license setup instructions provided by TotalSegmentator. Model weights
@@ -282,9 +316,11 @@ The scene contains medical image data and may be similar in size to the loaded v
 
 1. Use Prepare with the default required heart parts. After the normalized CT, pericardium and seven heart masks load, click the pinned Run anomaly detection button. For an existing case, open its normalized CT, import its pericardium with Import → Pericardium mask, then use Heart parts → Import heart masks… to select `prepared/<scan>/heartchambers_highres/` (or the folder of masks prepared by script 3b/3c). Results contains the generated-map choices.
 2. Select Training Python from your existing training environment, normally `/home/fabianst/.venv/bin/python` or your project `.venv/bin/python`. Keep using `.venv-interface` for the viewer itself.
-3. Select the matching frozen autoencoder and NEW diffusion checkpoint. The default is `data/diffusion_training/combined_mask_conditioned_v1/best.pt` (epoch 160 in the completed run; the epoch is read from the checkpoint, not hard-coded). Old unconditioned checkpoints are rejected. Model and export selections use new saved settings so the previous model is not silently reused.
-4. Select `data/diffusion_inputs/combined_mask_conditioned_v1` as the Conditioned export folder. It must contain the unchanged `conditioned_manifest.json` and `latent_scaling.json`. The frozen AE path is filled from `checkpoint_relative` if its field is empty; an explicitly relocated AE is accepted only when its checksum matches. These metadata verify the exact model pair and scaling; patient inference does not require the training NPZ arrays or original training scans.
+3. Select the matching frozen autoencoder and NEW diffusion checkpoint. The default is `data/diffusion_training/combined_mask_conditioned_2020_2021_v2/best.pt`; the epoch is read from the checkpoint, not hard-coded. Old unconditioned checkpoints are rejected. Model and export selections are remembered separately for each experiment so old saved paths cannot silently replace the new defaults.
+4. Select `data/diffusion_inputs/combined_mask_conditioned_2020_2021_v2` as the Conditioned export folder (the matching script 7e output). It must contain the unchanged `conditioned_manifest.json` and `latent_scaling.json`. The frozen AE path is filled from `checkpoint_relative` if its field is empty; an explicitly relocated AE is accepted only when its checksum matches. These metadata verify the exact model pair and scaling; patient inference does not require the training NPZ arrays or original training scans. Do not use the old v1 export/scaling with the expanded v2 checkpoint.
 5. Run anomaly detection first shows this CT's previous runs, including timestep, seeds, model epoch/checksum, date and status. Choose View selected run to load saved maps without CUDA, model files or a complete mask set. Choose New run… to select models and a different timestep. Inference settings defaults to timestep 250 and seeds 42, 123, 456; expand that section to change them. The timestep remains limited to the trained range 1–999. Each new run is separate; an existing result is never silently overwritten or reused just because its timestep matches.
+
+To change the default run later, edit only `EXPERIMENT` near the top of `Interface/mask_conditioning.py`. This one name selects both `data/diffusion_training/<EXPERIMENT>/best.pt` and `data/diffusion_inputs/<EXPERIMENT>/`. Alternatively, choose a different checkpoint and its matching export in the anomaly dialog; those selections are remembered for that experiment. Existing run history and scenes are not changed. Reports record the actual selected checkpoint's parent-folder name and epoch.
 
 The run/history button is available for a nonconstant normalized 208³ CT at 1 mm. Generating a NEW run additionally requires the pericardium and all seven nonempty binary heart masks on the exact native CT grid. The status identifies missing, empty or misaligned parts. Without these inputs, the history dialog still allows viewing saved results and disables New run. Import prepared masks rather than original-resolution segmentations. Geometry checks cannot establish patient identity: always use masks from the same CT.
 
@@ -336,6 +372,17 @@ follows input checks, encoding, denoising and saving. Denoising percentage count
 real reverse iterations across all seeds; decoding/saving can still be running
 after it reaches 100%. Neither rotation nor the scan effect advances progress.
 
+The waiting screen keeps raster drawing off the UI thread, with a bounded-size
+QImage and only one pending frame request. Slow machines drop obsolete visual
+frames instead of queuing them. The UI timer runs independently; elapsed time uses
+the wall clock, and fixed-width digits avoid horizontal movement as numbers change.
+Incoming progress bursts are combined at up to eight UI updates per second; seed
+completion events are retained. Styles and unchanged text are not rebuilt for each
+iteration. The bar and percentage ease toward the most recently reported progress,
+never ahead of it. The displayed timestep and completed-step count remain the real
+backend values (the backend reports denoising every five iterations), so they can
+still advance in groups. No estimate advances progress while inference is stalled.
+
 Hide animation stops drawing the heart while inference and live counters continue;
 Show animation resumes it. Show log, Open results and Cancel remain available in
 the pinned processing bar. Completion loads the results as usual. Failure and
@@ -373,19 +420,24 @@ The 3D display samples at most 256 points per axis. CT and error share one two-c
 
 ## Start screen
 
-The start screen contains three large clickable cards:
+The minimal welcome screen has a centred Heart CT icon/title and subtitle, above
+three fully clickable cards. The larger cobalt-blue centre card is the primary
+action; the white side cards provide direct imports. Icons are native vectors,
+with no extra image asset or dependency required.
 
 - Open NIfTI: select a CT volume (.nii or .nii.gz).
+- Prepare CT & masks (centre): select raw CT scans, the TotalSegmentator executable and a results directory, then use the existing preparation options to generate the prepared CT, pericardium and selected heart/effusion masks. The white Start preparation action and the entire blue card open this same workflow.
 - Open DICOM: choose the directory directly containing a CT series and select the desired series.
-- Prepare Mask: select a raw CT NIfTI, the TotalSegmentator executable and a results directory, then generate the pericardium mask and prepared CT.
 
-Choosing a card opens its selection flow and leads to the workspace. Cancelling returns to the start screen. Home returns to the cards. After a scan is loaded, Back to viewer appears on Home and returns to the same scan, mask, slice positions, window settings and 3D view within this session. Keyboard Tab and Space can be used to select cards.
+Choosing preparation opens the dedicated setup page; the viewer stays hidden through setup and processing. The import cards open their selection flow and lead to the workspace; cancelling their picker returns to the start screen. Home returns to the cards. After a scan is loaded, Back to viewer appears on Home and returns to the same scan, mask, slice positions, window settings and 3D view within this session. Keyboard Tab and Space can be used to select cards.
 
 ## Saved results
 
-In Prepare Mask, enable **Also extract pericardial effusion** to run the additional
-TotalSegmentator `pleural_pericard_effusion` task on the original HU scan. Its model
-may download on first use. The checkbox is remembered for later preparations.
+In Prepare CT & masks, pericardial effusion has a separate Prepare for anomaly
+detection checkbox, selected by default. Clear it to skip the effusion task while
+keeping heart structures enabled. When selected, its TotalSegmentator
+`pleural_pericard_effusion` task runs on the original HU scan; the model may
+download on first use.
 This saves a separate binary `pericardial_effusion` label. The pericardium controls
 CT preparation and error scoring; the seven heart-part masks condition diffusion.
 Effusion is not an extra conditioning channel in the current trained model.
@@ -419,7 +471,7 @@ After successful preparation, Open results opens the exact run directory in the 
 
 ## Animated preparation preview
 
-During Prepare Mask, the workspace displays a 3D visualization of the original CT. It uses a true inclusive display threshold of -100 to 200 HU: voxels outside that band are transparent. The CT rotates about its physical Z axis and a cyan grid plane sweeps through it, while actual stage messages and elapsed time remain visible. Pause animation pauses the visual effect without pausing processing.
+During preparation, the workspace displays a 3D visualization of the original CT. It uses a true inclusive display threshold of -100 to 200 HU: voxels outside that band are transparent. The CT rotates about its physical Z axis and a cyan grid plane sweeps through it, while actual stage messages and elapsed time remain visible. Pause animation pauses the visual effect without pausing processing.
 
 The preview is a small display copy, typically capped at 144 samples per axis before oblique reformatting, generated from the raw CT already in memory. It is independent of the -200 to 150 HU training normalization. It runs at a limited frame rate and releases its rendering resources on success, failure, cancellation or window close. On success the prepared CT and mask appear automatically. If preview creation fails, preparation continues and the reason appears in the log.
 
@@ -445,6 +497,16 @@ The scanner effect is decorative; it does not show live segmentation accuracy or
 ## Startup compatibility
 
 The launcher now initializes Qt before importing the imaging and viewer libraries. It uses PySide6's bundled plugin directory, the built-in Fusion style and the generic platform theme for this process. Your local xcb libraries are retained. Direct launches of ct_viewer.py use the same startup code.
+
+On Linux, when `DISPLAY` is available, startup selects Qt's `xcb` backend for the native VTK widgets, including on a Wayland desktop through XWayland. This happens before QApplication is created. Explicit test backends such as `offscreen` and `minimal` are retained. Startup should print `Qt ready (xcb)` for native 3D use. The application's settings do not change your desktop session.
+
+If Qt is actually running on Wayland (for example through a command-line override), the preparation preview and main 3D view reject native VTK window creation before it can receive an incompatible window handle. Preparation continues with its ordinary progress/log display; 2D viewing remains available. Without X11/XWayland, those native 3D widgets remain unavailable. This guard prevents the `vtkXOpenGLRenderWindow` / `BadWindow` crash; a Python `try/except` around VTK initialization alone cannot catch native process termination.
+
+To retry explicitly using your existing local xcb libraries:
+
+```bash
+QT_QPA_PLATFORM=xcb bash Interface/launch.sh
+```
 
 Fault tracebacks are enabled automatically. Startup prints three checkpoints: Initializing Qt, Qt ready, and Viewer ready. If it still fails, paste these checkpoints and the traceback.
 

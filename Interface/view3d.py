@@ -274,6 +274,8 @@ class VolumeView(QtWidgets.QWidget):
     def setup_vtk(self):
         if self.widget is not None:
             return
+        from startup import require_vtk_platform
+        require_vtk_platform()
         # Lazy loading keeps 2D viewing usable even before VTK is installed.
         import vtk
         import vtkmodules.qt

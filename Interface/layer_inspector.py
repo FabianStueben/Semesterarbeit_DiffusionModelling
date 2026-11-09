@@ -240,7 +240,7 @@ class LayerInspector(QtCore.QObject):
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing);p.setPen(QtCore.Qt.PenStyle.NoPen)
         for i,color in enumerate(('#6599ED','#E76573','#77BD76')):p.setBrush(QtGui.QColor(color));p.drawEllipse(1+i*11,8,9,9)
         p.end();self.rows['anatomy'].swatch.setPixmap(pix)
-        self.rows['mask'].swatch.setPixmap(icon('mask','#6BAC69',24).pixmap(24,24))
+        self.rows['mask'].swatch.setPixmap(icon('pericardium',size=24).pixmap(24,24))
 
     def snapshot(self):
         positions=dict(self.positions)

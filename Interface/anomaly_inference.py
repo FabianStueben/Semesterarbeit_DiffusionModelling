@@ -103,7 +103,7 @@ def load_models(args):
               weights=saved.get('weights_for_inference','checkpoint_model_state_dict'),
               autoencoder_model_config=ae_saved['model_config'],diffusion_model_config=saved['model_config'],
               scheduler_config=saved['scheduler_config'],amp=bool(saved['core_config']['amp']),
-              experiment='combined_mask_conditioned_v1',structures=list(STRUCTURES),
+              experiment=Path(args.diffusion).resolve().parent.name,structures=list(STRUCTURES),
               conditioning_method='channel_concatenation',condition_shape_czyx=list(CONDITION_SHAPE),
               condition_pooling='4x4x4 mean occupancy; float16 round trip then float32; no pericardium filtering',
               known_patient_split_membership=membership,
