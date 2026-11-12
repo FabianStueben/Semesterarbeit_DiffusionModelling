@@ -10,8 +10,8 @@ import json
 import math
 import time
 from pathlib import Path
-from mask_conditioning import (STRUCTURES, LATENT_SHAPE, CONDITION_SHAPE, read_export,
-                               read_heart_images, pool_masks)
+from mask_conditioning import LATENT_SHAPE, read_export, read_conditions, pool_conditions
+from model_profiles import PROFILES, profile, manifest_name
 
 
 def sha(path):
@@ -53,13 +53,14 @@ def read_inputs(ct_path,mask_path):
     return ct,x,labels>0
 
 
-def validate_provenance(manifest_path,scale_path,saved,ae_saved,ae_path):
-    manifest,factor,signature=read_export(Path(manifest_path).parent)
-    if (saved.get('model_config',{}).get('in_channels')!=11
-            or saved.get('model_config',{}).get('out_channels')!=4
-            or saved.get('structures')!=list(STRUCTURES)
-            or saved.get('conditioning_method')!='channel_concatenation'):
-        raise ValueError('Select the NEW mask-conditioned diffusion checkpoint: 11 input channels, four outputs and the saved seven-mask order. The old unconditioned checkpoint is not supported here.')
+def validate_provenance(manifest_path,scale_path,saved,ae_saved,ae_path,model_id="heart"):
+    expected=profile(model_id)["structures"]
+    manifest,factor,signature=read_export(Path(manifest_path).parent,model_id)
+    actual=saved.get('model_config',{}).get('in_channels')
+    if (actual!=4+len(expected) or saved.get('model_config',{}).get('out_channels')!=4
+            or (expected and (saved.get('structures')!=list(expected) or saved.get('conditioning_method')!='channel_concatenation'))
+            or (not expected and (saved.get('structures') or saved.get('conditioning_method') not in (None,'none')))):
+        raise ValueError(f'Selected model {profile(model_id)["name"]} requires {4+len(expected)} inputs and four outputs; checkpoint reports {actual} inputs. Choose the matching model/export. A seven-mask checkpoint cannot run without its masks.')
     if (saved['autoencoder_sha256']!=manifest['checkpoint_sha256']
             or saved['core_config']['latent_export_signature']!=signature
             or not math.isclose(float(saved['scale_factor']),factor,rel_tol=1e-7)
@@ -84,11 +85,13 @@ def load_models(args):
     from generative.networks.schedulers import DDIMScheduler
     event('Loading and checking frozen model checkpoints',phase='models')
     root=Path(args.latent_dir)
+    selected=profile(args.model_id);structures=selected['structures']
+    manifest_file=root/manifest_name(args.model_id)
     # These are the user's trusted training checkpoints, including their saved configs.
     saved=torch.load(args.diffusion,map_location='cpu',weights_only=False)
     ae_saved=torch.load(args.autoencoder,map_location='cpu',weights_only=False)
-    manifest,factor=validate_provenance(root/'conditioned_manifest.json',root/'latent_scaling.json',
-                                       saved,ae_saved,args.autoencoder)
+    manifest,factor=validate_provenance(manifest_file,root/'latent_scaling.json',
+                                       saved,ae_saved,args.autoencoder,args.model_id)
     ae=AutoencoderKL(**ae_saved['model_config']).to('cuda').eval().requires_grad_(False)
     ae.load_state_dict(ae_saved['model_state_dict'],strict=True)
     model=DiffusionModelUNet(**saved['model_config']).to('cuda').eval().requires_grad_(False)
@@ -103,14 +106,15 @@ def load_models(args):
               weights=saved.get('weights_for_inference','checkpoint_model_state_dict'),
               autoencoder_model_config=ae_saved['model_config'],diffusion_model_config=saved['model_config'],
               scheduler_config=saved['scheduler_config'],amp=bool(saved['core_config']['amp']),
-              experiment=Path(args.diffusion).resolve().parent.name,structures=list(STRUCTURES),
-              conditioning_method='channel_concatenation',condition_shape_czyx=list(CONDITION_SHAPE),
-              condition_pooling='4x4x4 mean occupancy; float16 round trip then float32; no pericardium filtering',
+              experiment=Path(args.diffusion).resolve().parent.name,model_id=args.model_id,model_name=selected['name'],structures=list(structures),
+              conditioning_method='channel_concatenation' if structures else 'none',condition_shape_czyx=[len(structures),52,52,52],
+              condition_pooling='4x4x4 mean occupancy; float16 round trip then float32; no pericardium filtering' if structures else 'none',
               known_patient_split_membership=membership,
-              conditioned_manifest_sha256=sha(root/'conditioned_manifest.json'),latent_scaling_sha256=sha(root/'latent_scaling.json'))
-    event(f'Mask-conditioned diffusion · epoch {info["epoch"]} · 7 heart masks · {info["weights"]}',phase='models',epoch=info['epoch'])
+              latent_manifest_file=manifest_file.name,latent_manifest_sha256=sha(manifest_file),latent_scaling_sha256=sha(root/'latent_scaling.json'))
+    if structures:info['conditioned_manifest_sha256']=info['latent_manifest_sha256']
+    event(f'{selected["name"]} · epoch {info["epoch"]} · {len(structures)} conditioning masks · {info["weights"]}',phase='models',epoch=info['epoch'],model_name=selected['name'])
     return dict(torch=torch,ae=ae,model=model,scheduler=DDIMScheduler,device='cuda',factor=factor,
-                amp=info['amp'],encode_amp=bool(manifest.get('configuration',{}).get('amp',info['amp'])),info=info)
+                amp=info['amp'],encode_amp=bool(manifest.get('configuration',{}).get('amp',manifest.get('amp',info['amp']))),info=info)
 
 
 def run_case(args,context,progress=event):
@@ -120,8 +124,10 @@ def run_case(args,context,progress=event):
     torch=context['torch'];device=context['device'];ae=context['ae'];model=context['model']
     factor=context['factor'];use_amp=context['amp']
     ct,x,fg=read_inputs(args.input_ct,args.mask)
-    heart_images=read_heart_images(args.heart_masks,ct)
-    condition=pool_masks(heart_images)
+    heart_images=read_conditions(args.model_id,args.heart_masks,args.effusion_mask,ct)
+    condition=pool_conditions(args.model_id,heart_images)
+    structures=profile(args.model_id)['structures']
+    mask_paths=list(args.heart_masks)+([args.effusion_mask] if args.effusion_mask else [])
     output=Path(args.output_dir)
     output.mkdir(parents=True,exist_ok=True)
     paths={key:str(output/name) for key,name in dict(
@@ -130,11 +136,11 @@ def run_case(args,context,progress=event):
         ae_reconstruction='autoencoder_only_reconstruction.nii.gz',ae_error='autoencoder_only_error.nii.gz',
         ae_error_pericardium='autoencoder_only_error_pericardium.nii.gz',
         variability='seed_variability_std_pericardium.nii.gz').items()}
-    report=dict(status='running',purpose='interactive_frozen_model_reconstruction_error',
+    report=dict(run_type='reconstruction',status='running',purpose='interactive_frozen_model_reconstruction_error',
                 patient=args.patient,input_ct=str(args.input_ct),mask=str(args.mask),
                 ct_sha256=sha(args.input_ct),mask_sha256=sha(args.mask),noise_level=args.noise_level,
                 seeds=args.seeds,sampling_grid_steps=1000,ddim_eta=0.,
-                heart_masks={name:dict(path=str(path),sha256=sha(path)) for name,path in zip(STRUCTURES,args.heart_masks)},
+                heart_masks={name:dict(path=str(path),sha256=sha(path)) for name,path in zip(structures,mask_paths)},
                 condition_sha256=hashlib.sha256(condition.tobytes()).hexdigest(),
                 native_grid=dict(size=ct.GetSize(),spacing=ct.GetSpacing(),origin=ct.GetOrigin(),direction=ct.GetDirection()),
                 outputs=paths,**context['info'],
@@ -183,7 +189,7 @@ def run_case(args,context,progress=event):
                 for index,step in enumerate(chain,1):
                     t=torch.full((1,),step,device=device,dtype=torch.long)
                     with torch.amp.autocast(device_type=device,enabled=use_amp):
-                        prediction=model(torch.cat((current,condition_tensor),dim=1),timesteps=t)
+                        prediction=model(torch.cat((current,condition_tensor),dim=1) if condition.shape[0] else current,timesteps=t)
                     current,_=sampler.step(prediction.float(),step,current.float(),eta=0.)
                     done=(n-1)*len(chain)+index
                     if index==1 or index%5==0 or index==len(chain):
@@ -218,8 +224,9 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for name in ('input-ct','mask','autoencoder','diffusion','latent-dir','output-dir'):
         parser.add_argument('--'+name,type=Path,required=True)
-    parser.add_argument('--heart-masks',type=Path,nargs=7,required=True,
-                        help='Seven prepared masks in order: '+', '.join(STRUCTURES))
+    parser.add_argument('--model-id',choices=tuple(PROFILES),default='heart')
+    parser.add_argument('--heart-masks',type=Path,nargs=7,default=[])
+    parser.add_argument('--effusion-mask',type=Path)
     parser.add_argument('--patient',required=True)
     parser.add_argument('--noise-level',type=int,default=250)
     parser.add_argument('--seeds',type=int,nargs='+',default=[42,123,456])
@@ -229,7 +236,7 @@ def main():
     if Path(args.output_dir).exists() and any(Path(args.output_dir).iterdir()):
         parser.error('Inference output must be empty; previous outputs will not be overwritten.')
     ct,_,_=read_inputs(args.input_ct,args.mask)
-    read_heart_images(args.heart_masks,ct)
+    read_conditions(args.model_id,args.heart_masks,args.effusion_mask,ct)
     run_case(args,load_models(args))
     event('Anomaly maps saved',phase='complete')
 

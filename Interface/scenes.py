@@ -11,6 +11,7 @@ import numpy as np
 import SimpleITK as sitk
 from PySide6 import QtCore,QtWidgets
 from anatomy_data import PARTS
+from anomaly_runs import MAP_NAMES,RECON_NAMES,OPTIONAL_MAP_NAMES,OPTIONAL_RECON_NAMES
 from palettes import CMAPS,validate_palette
 
 FORMAT='heart-ct-scene'
@@ -19,8 +20,8 @@ STYLE=('roi','cmap','low','high','gamma','opacity2d','opacity3d','brightness3d',
 TWO_D=('preset','level','width','show_mask','opacity','show_ct_2d')
 THREE_D=('backend','show_ct','show_surface','density','ct_palette','surface_opacity','lower','upper',
          'crop','inside_only','exclude_errors','clip_enabled','clip_axis','clip_position','flip','show_cut_slice','show_plane')
-MAPS=('error','error_pericardium','ae_error','variability')
-RECONS=('reconstruction','ae_reconstruction')
+MAPS=tuple(MAP_NAMES)+tuple(OPTIONAL_MAP_NAMES)
+RECONS=tuple(RECON_NAMES)+tuple(OPTIONAL_RECON_NAMES)
 ASSETS={'image':'data/display_ct.mha','native_image':'data/native_ct.mha','native_mask':'data/native_mask.mha',
         'mask':'data/mask.npy','error':'data/error.npy','reconstruction':'data/reconstruction.npy'}
 ASSETS.update({f'anatomy_{key}':f'data/anatomy_{key}.npy' for key in PARTS})
@@ -128,6 +129,7 @@ def capture(viewer):
     anatomy = viewer.anatomy_state
     document['anatomy'] = dict(visible=dict(anatomy.visible), show2d=anatomy.show2d, show3d=anatomy.show3d,
                                opacity2d=anatomy.opacity2d, opacity3d=anatomy.opacity3d)
+    document['effusion_style']={key:getattr(anatomy,key.replace('show','show_effusion').replace('opacity','opacity_effusion')) for key in ('show2d','show3d','opacity2d','opacity3d')}
     data.update({f'anatomy_{key}':np.array(array,copy=True) for key,array in anatomy.arrays.items()})
     data.update({f'native_anatomy_{key}':sitk.Image(image) for key,image in viewer.native_heart_parts.items()})
     return document,data,dict(generated)
@@ -221,7 +223,7 @@ def validate_document(doc):
         view=doc['inspector']
         if (not isinstance(view,dict) or type(view.get('width')) is not int or not 264<=view['width']<=480
                 or not isinstance(view.get('selected'),dict)
-                or any(k not in ('0','1','2') or v not in ('ct','error','anatomy','mask','tools','results') for k,v in view['selected'].items())
+                or any(k not in ('0','1','2') or v not in ('ct','error','anatomy','effusion','mask','tools','results') for k,v in view['selected'].items())
                 or not isinstance(view.get('positions',{}),dict)
                 or any(not isinstance(k,str) or type(v) is not int or not 0<=v<2**31 for k,v in view.get('positions',{}).items())):
             raise ValueError('Invalid layer inspector settings.')
@@ -249,7 +251,7 @@ def validate_document(doc):
         if camera['clipping_range'][0]<=0 or camera['clipping_range'][1]<=camera['clipping_range'][0]:raise ValueError('Invalid camera clipping range.')
     if not isinstance(doc.get('folds'),dict) or any(type(x) is not bool for x in doc['folds'].values()):raise ValueError('Invalid panel state.')
     if not isinstance(doc.get('sidebar_positions'),dict) or any(type(v) is not int or v<0 for v in doc['sidebar_positions'].values()):raise ValueError('Invalid sidebar offset.')
-    if doc.get('generated_selection') not in range(4):raise ValueError('Invalid generated map selection.')
+    if doc.get('generated_selection') not in range(6):raise ValueError('Invalid generated map selection.')
     anatomy=doc.get('anatomy')
     if anatomy is not None:
         if not isinstance(anatomy,dict) or set(anatomy)!=set(('visible','show2d','show3d','opacity2d','opacity3d')):
@@ -260,6 +262,12 @@ def validate_document(doc):
             raise ValueError('Invalid anatomy visibility.')
         if any(type(anatomy[key]) not in (int,float) or not 0<=anatomy[key]<=1 for key in ('opacity2d','opacity3d')):
             raise ValueError('Invalid anatomy opacity.')
+    if 'effusion_style' in doc:
+        effusion=doc['effusion_style']
+        if (not isinstance(effusion,dict) or set(effusion)!=set(('show2d','show3d','opacity2d','opacity3d'))
+                or any(type(effusion[k]) is not bool for k in ('show2d','show3d'))
+                or any(type(effusion[k]) not in (int,float) or not 0<=effusion[k]<=1 for k in ('opacity2d','opacity3d'))):
+            raise ValueError('Invalid independent effusion style.')
     for key,name in doc.get('assets',{}).items():
         if ASSETS.get(key)!=name:raise ValueError('Invalid scene asset path.')
     if not {'image','native_image'}.issubset(doc.get('assets',{})):raise ValueError('Scene is missing its CT volumes.')
@@ -366,6 +374,9 @@ def apply(viewer,result):
     state=viewer.anatomy_state
     for key in ('show2d','show3d','opacity2d','opacity3d'):
         if key in anatomy:setattr(state,key,anatomy[key])
+    for key in ('show2d','show3d','opacity2d','opacity3d'):
+        target=key.replace('show','show_effusion').replace('opacity','opacity_effusion')
+        setattr(state,target,doc.get('effusion_style',{}).get(key,anatomy.get(key,getattr(state,target))))
     state.visible={key:anatomy.get('visible',{}).get(key,True) for key in arrays}
     state.changed.emit('style')
     viewer.source_ct_path=doc.get('source_ct_path');viewer.case_directory=doc.get('case_directory')
@@ -401,9 +412,10 @@ def apply(viewer,result):
         if key in doc['folds']:group.set_expanded(doc['folds'][key])
     viewer.anomaly_maps={key:value for key,value in result['generated'].items() if key in MAPS}
     viewer.anomaly_reconstructions={key:value for key,value in result['generated'].items() if key in RECONS}
-    if not set(RECONS).issubset(viewer.anomaly_reconstructions) or not set(MAPS).issubset(viewer.anomaly_maps):
+    if not set(RECON_NAMES).issubset(viewer.anomaly_reconstructions) or not set(MAP_NAMES).issubset(viewer.anomaly_maps):
         viewer.anomaly_maps={};viewer.anomaly_reconstructions={}
-    viewer.anomaly_map_choice.setCurrentIndex(doc['generated_selection'])
+    viewer.configure_anomaly_results(viewer.anomaly_run_metadata)
+    viewer.anomaly_map_choice.setCurrentIndex(min(doc['generated_selection'],viewer.anomaly_map_choice.count()-1))
     viewer.current_results_dir=doc.get('results_directory')
     viewer.open_results_button.setEnabled(bool(viewer.current_results_dir and Path(viewer.current_results_dir).is_dir()))
     viewer.processing_panel.hide()

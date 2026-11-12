@@ -9,10 +9,14 @@ import SimpleITK as sitk
 from PySide6 import QtCore, QtWidgets
 from mask_conditioning import same_grid
 from ui_theme import label
+from model_profiles import model_label
+from run_types import run_name,run_type
 
 MAP_NAMES = dict(error='mean_absolute_error.nii.gz', error_pericardium='mean_absolute_error_pericardium.nii.gz',
                  ae_error='autoencoder_only_error.nii.gz', variability='seed_variability_std_pericardium.nii.gz')
 RECON_NAMES = dict(reconstruction='mean_reconstruction.nii.gz', ae_reconstruction='autoencoder_only_reconstruction.nii.gz')
+OPTIONAL_MAP_NAMES=dict(error_edit='mean_absolute_error_edit_region.nii.gz',raw_error='raw_model_error_pericardium.nii.gz')
+OPTIONAL_RECON_NAMES=dict(raw_reconstruction='mean_raw_model_reconstruction.nii.gz')
 
 
 def read_json(path):
@@ -56,16 +60,21 @@ def run_summary(report,baseline=False):
     if not isinstance(level,int) or not 1<=level<=999:return 'Noise timestep: unknown · imported reconstruction'
     values=report.get('seeds',[])
     seeds=', '.join(str(s) for s in values) if isinstance(values,list) and values else 'unknown'
-    epoch=report.get('epoch','unknown')
     prefix=f'Autoencoder baseline · no diffusion steps · parent run t={level}' if baseline else f'Noise timestep: {level}'
-    return f'{prefix} · Seeds: {seeds} · Diffusion epoch: {epoch}'
+    if run_type(report)=='effusion_inpainting':
+        prefix=('Autoencoder baseline · no diffusion steps · parent inpainting run' if baseline else 'Effusion inpainting · full t999→0 · outside-edit pixels copied')
+        if report.get('display_output')=='raw_model' and not baseline:prefix='Effusion inpainting · raw model output (uncomposited)'
+        if report.get('inpainting_status')=='skipped_empty_effusion':prefix+=' · empty mask: no diffusion samples'
+    return f'{prefix} · Seeds: {seeds} · Model: {model_label(report)}'
 
 
 def saved_paths(run_dir,report):
     out=Path(run_dir).resolve()/'outputs'
     paths={}
     if not isinstance(report.get('outputs'),dict):raise ValueError('Run has no output list.')
-    for key,name in {**MAP_NAMES,**RECON_NAMES}.items():
+    names={**MAP_NAMES,**RECON_NAMES}
+    names.update({key:name for key,name in {**OPTIONAL_MAP_NAMES,**OPTIONAL_RECON_NAMES}.items() if key in report['outputs']})
+    for key,name in names.items():
         recorded=report.get('outputs',{}).get(key)
         if not isinstance(recorded,str) or Path(recorded).name!=name:
             raise ValueError('Run is missing a recognized output: '+key)
@@ -116,8 +125,8 @@ def scan_runs(roots,image,case_name):
             if not isinstance(seeds,list):seeds=[]
             rows.append(dict(run_dir=str(folder),noise_level=report.get('noise_level',options.get('noise_level')),
                 seeds=seeds,epoch=report.get('epoch','—'),
-                model=report.get('diffusion_sha256','')[:10] or Path(options.get('diffusion','')).name,
-                started=record.get('started_utc',folder.name),status=status if not reason else 'Missing outputs',
+                model=model_label(report,options),checkpoint=report.get('diffusion_sha256','')[:10] or Path(options.get('diffusion','')).name,
+                method=run_name(report,options),started=record.get('started_utc',folder.name),status=status if not reason else 'Missing outputs',
                 available=available,reason=reason,report=report))
     return sorted(rows,key=lambda row:str(row['started']),reverse=True)
 
@@ -130,14 +139,14 @@ def load_saved_run(run_dir,image,display_reference):
     if not same_grid(original,image) or not matches_identity(image_identity(original),image_identity(image)):
         raise ValueError('This anomaly run belongs to a different CT volume or physical grid.')
     paths=saved_paths(run_dir,report)
-    error_image=sitk.ReadImage(paths['error']);recon_image=sitk.ReadImage(paths['reconstruction'])
+    error_image=sitk.ReadImage(paths['error_pericardium']);recon_image=sitk.ReadImage(paths['reconstruction'])
     if not same_grid(error_image,image) or not same_grid(recon_image,image):
         raise ValueError('Saved anomaly output geometry differs from the prepared CT.')
     error,metadata=align_scalar(error_image,display_reference)
     reconstructed,rmeta=align_scalar(recon_image,display_reference,'reconstruction')
     return dict(error=error,error_metadata=metadata,reconstruction=reconstructed,reconstruction_metadata=rmeta,
-                run_dir=str(run_dir),maps={k:paths[k] for k in MAP_NAMES},
-                reconstructions={k:paths[k] for k in RECON_NAMES},report=report,output_dir=str(run_dir/'outputs'))
+                run_dir=str(run_dir),maps={k:paths[k] for k in (*MAP_NAMES,*OPTIONAL_MAP_NAMES) if k in paths},
+                reconstructions={k:paths[k] for k in (*RECON_NAMES,*OPTIONAL_RECON_NAMES) if k in paths},report=report,output_dir=str(run_dir/'outputs'))
 
 
 class HistoryWorker(QtCore.QThread):
@@ -162,25 +171,28 @@ class SavedRunLoader(QtCore.QThread):
 class RunHistoryDialog(QtWidgets.QDialog):
     def __init__(self,rows,output_root,can_run=True,reason='',parent=None):
         super().__init__(parent);self.rows=rows;self.action=None;self.run_dir=None
+        # NumPy comparisons can return numpy.bool_; Qt requires a Python bool.
+        can_run=bool(can_run)
         self.setWindowTitle('Anomaly runs for this CT');self.resize(960,540)
         layout=QtWidgets.QVBoxLayout(self);layout.setContentsMargins(24,24,24,24)
         layout.addWidget(label('Anomaly detection','heading'))
-        layout.addWidget(label('View a completed run or generate another with a different timestep. '
+        layout.addWidget(label('View a completed run or generate another with a different method, model or timestep. '
                                'Viewing saved results does not load models.','subtle',True))
-        self.table=QtWidgets.QTableWidget(len(rows),6)
-        self.table.setHorizontalHeaderLabels(['Date (UTC)','Timestep','Seeds','Epoch','Model','Status'])
+        self.table=QtWidgets.QTableWidget(len(rows),7)
+        self.table.setHorizontalHeaderLabels(['Date (UTC)','Run type','Timestep','Seeds','Model','Checkpoint','Status'])
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.verticalHeader().hide()
         self.table.horizontalHeader().setMinimumSectionSize(90)
         self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setStretchLastSection(False)
+        self.table.horizontalHeader().setSectionResizeMode(4,QtWidgets.QHeaderView.ResizeMode.Stretch)
         for i,row in enumerate(rows):
-            values=[str(row['started']).replace('T',' ')[:19],row['noise_level'],', '.join(map(str,row['seeds'])),
-                    row['epoch'],row['model'],row['status']]
+            values=[str(row['started']).replace('T',' ')[:19],row.get('method','Standard reconstruction'),row['noise_level'],', '.join(map(str,row['seeds'])),
+                    row['model'],row.get('checkpoint','—'),row['status']]
             for j,value in enumerate(values):
-                item=QtWidgets.QTableWidgetItem(str(value));item.setToolTip(row['run_dir']+'\n'+row['reason'])
+                item=QtWidgets.QTableWidgetItem(str(value));item.setToolTip(row['model']+'\n'+row['run_dir']+'\n'+row['reason'])
                 self.table.setItem(i,j,item)
         layout.addWidget(self.table,1)
         if not rows:layout.addWidget(label('No previous runs found for this CT.','fieldHint',True))

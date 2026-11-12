@@ -25,9 +25,11 @@ from anomaly_preview import AnomalyPreview
 from layer_inspector import LayerInspector
 from anomaly import AnomalyDialog, AnomalyWorker, AnomalyMapLoader
 from anomaly_runs import anomaly_root,run_summary,HistoryWorker,SavedRunLoader,RunHistoryDialog
-from anatomy import AnatomyState, AnatomyControls, AnatomyLoader
+from run_types import run_type
+from anatomy import AnatomyState, AnatomyControls, AnatomyLoader, EffusionLoader
 from anatomy_data import align_binary, read_binary, mask_cases
-from mask_conditioning import PART_KEYS, same_grid, validate_heart_images
+from mask_conditioning import PART_KEYS, same_grid
+from model_profiles import validate_case, model_label
 from batch_preparation import run_batch, BatchResultsDialog
 import scenes
 from ui_theme import CompactSpinBox, SafeComboBox, fold, icon, brand_icon, label, field, percentage, LaunchCard, ElidedLabel, apply_theme, SlimSlider, AdaptiveStack
@@ -403,7 +405,7 @@ class SliceView(QtWidgets.QWidget):
                                                      interpolation='nearest', zorder=2.5)
             else:
                 self.anatomy_artist.set_data(rgba)
-            self.anatomy_artist.set_visible(anatomy.show2d)
+            self.anatomy_artist.set_visible(any(anatomy.layer_visible(key,'2d') for key in anatomy.arrays))
         elif self.anatomy_artist is not None:
             self.anatomy_artist.remove()
             self.anatomy_artist = None
@@ -507,7 +509,6 @@ class Viewer(QtWidgets.QMainWindow):
         self.anomaly_run_metadata={}
         self.comparison_run_metadata={}
         self.native_heart_parts = {}
-        self.anomaly_mask_error = 'Prepare or import all seven heart masks.'
         self.prepared_input_eligible = False
         self.anomaly_maps = {}
         self.anomaly_reconstructions = {}
@@ -715,7 +716,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.remove_mask.setEnabled(False)
         self.remove_mask.clicked.connect(self.clear_mask)
         group.addWidget(self.remove_mask)
-        self.anatomy_section = fold(settings,'Heart parts & effusion')
+        self.anatomy_section = fold(settings,'Heart parts')
         self.anatomy_controls = AnatomyControls(self.anatomy_state)
         self.anatomy_controls.import_requested.connect(self.choose_anatomy)
         self.anatomy_section.body_layout.addWidget(self.anatomy_controls)
@@ -728,7 +729,7 @@ class Viewer(QtWidgets.QMainWindow):
         group.addWidget(label('Adds a linked original / reconstruction comparison.','fieldHint',True))
         self.anomaly_section = fold(settings,'Anomaly detection')
         group = self.anomaly_section.body_layout
-        self.anomaly_hint = label('Load the prepared normalized CT, pericardium and all seven heart masks.','fieldHint',True)
+        self.anomaly_hint = label('Choose a diffusion model; required masks are checked for that model.','fieldHint',True)
         group.addWidget(self.anomaly_hint)
         self.anomaly_button = QtWidgets.QPushButton('Run anomaly detection')
         self.anomaly_button.setProperty('primary',True)
@@ -738,6 +739,8 @@ class Viewer(QtWidgets.QMainWindow):
         self.anomaly_map_choice = SafeComboBox()
         self.anomaly_map_choice.addItems(['Diffusion error · full map','Diffusion error · pericardium',
                                          'Autoencoder baseline error','Seed variability · pericardium'])
+        self.anomaly_map_keys=['error','error_pericardium','ae_error','variability']
+        self.anomaly_map_choice.setCurrentIndex(1)
         self.anomaly_map_choice.setEnabled(False)
         self.anomaly_map_choice.activated.connect(self.load_anomaly_map)
         field(group,'Generated maps',self.anomaly_map_choice)
@@ -883,7 +886,10 @@ class Viewer(QtWidgets.QMainWindow):
     def sync_case_badge(self):
         report=self.anomaly_run_metadata
         known=isinstance(report.get('noise_level'),int)
-        self.run_badge.setText(f'Diffusion · t{report.get("noise_level")} · epoch {report.get("epoch","—")}' if known else '')
+        name=model_label(report).split(' · ',1)[0]
+        if run_type(report)=='effusion_inpainting':name+=' · inpainting'
+        self.run_badge.setText(f'{name} · t{report.get("noise_level")}' if known else '')
+        self.run_badge.setToolTip(model_label(report))
         self.run_badge.setVisible(known)
 
     def save_current_scene(self):
@@ -1209,8 +1215,26 @@ class Viewer(QtWidgets.QMainWindow):
         self.worker.finished.connect(self.load_finished)
         self.worker.start()
 
+    def choose_effusion(self):
+        if self.image is None or (self.worker is not None and self.worker.isRunning()):return
+        path,_=QtWidgets.QFileDialog.getOpenFileName(self,'Select prepared pericardial effusion mask','','NIfTI (*.nii *.nii.gz)')
+        if not path:return
+        self.set_busy(True);self.statusBar().showMessage('Loading pericardial effusion mask…')
+        self.worker=EffusionLoader(path,self.image,self)
+        self.worker.loaded.connect(self.loaded_anatomy);self.worker.failed.connect(self.show_error)
+        self.worker.finished.connect(self.load_finished);self.worker.start()
+
+    def clear_effusion(self):
+        arrays={k:a for k,a in self.anatomy_state.arrays.items() if k!='pericardial_effusion'}
+        native={k:i for k,i in self.native_heart_parts.items() if k!='pericardial_effusion'}
+        self.set_anatomy(arrays,native_images=native)
+        self.inspector.select('effusion')
+
     def loaded_anatomy(self, arrays):
-        self.set_anatomy(arrays,native_images=self.worker.native_images)
+        # Importing either group preserves the other group for the same loaded CT.
+        native={**self.native_heart_parts,**self.worker.native_images}
+        self.set_anatomy({**self.anatomy_state.arrays,**arrays},native_images=native)
+        if set(arrays)=={'pericardial_effusion'}:self.inspector.select('effusion')
 
     def set_anatomy(self, arrays, native_images=None):
         if any(a.shape != self.array.shape or not np.isin(a, (0, 1)).all() for a in arrays.values()):
@@ -1222,15 +1246,11 @@ class Viewer(QtWidgets.QMainWindow):
             for key,array in arrays.items():
                 native=sitk.GetImageFromArray(array.astype(np.uint8));native.CopyInformation(self.native_image)
                 self.native_heart_parts[key]=native
-        try:
-            validate_heart_images(self.native_heart_parts,self.native_image)
-            self.anomaly_mask_error=''
-        except ValueError as exc:self.anomaly_mask_error=str(exc)
         self.anatomy_state.set_layers(arrays)
         if hasattr(self,'inspector'):self.inspector.select('anatomy')
         self.anatomy_section.set_expanded(bool(arrays))
         self.volume_view.anatomy_section.set_expanded(bool(arrays))
-        self.statusBar().showMessage(f'{len(arrays)} colored anatomy layers loaded · Heart parts & effusion settings')
+        self.statusBar().showMessage(f'{len(arrays)} anatomy masks loaded · separate Heart parts and Pericardial effusion layers')
 
     def pipeline_failed(self, message):
         self.stop_processing_preview(return_to_viewer=False)
@@ -1269,13 +1289,14 @@ class Viewer(QtWidgets.QMainWindow):
         worker.finished.connect(finished);worker.start()
 
     def present_anomaly_history(self,rows,output_root):
-        can_run=self.native_mask is not None and not self.anomaly_mask_error
-        reason=self.anomaly_mask_error if self.native_mask is not None else 'Import the matching pericardium and seven prepared heart masks.'
+        can_run=bool(self.prepared_input_eligible)
+        reason='Load a prepared normalized 208³ CT at 1 mm.'
         history=RunHistoryDialog(rows,output_root,can_run,reason,self)
         if history.exec()!=QtWidgets.QDialog.DialogCode.Accepted:return
         if history.action=='view':
             self.open_anomaly_run(history.run_dir);return
-        dialog = AnomalyDialog(self,output_root=output_root)
+        dialog = AnomalyDialog(self,output_root=output_root,reference=self.native_image,
+                               pericardium=self.native_mask,heart_masks=self.native_heart_parts)
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:return
         self.start_anomaly(dialog.options)
 
@@ -1289,7 +1310,10 @@ class Viewer(QtWidgets.QMainWindow):
         self.worker.start()
 
     def start_anomaly(self,options):
-        if not self.prepared_input_eligible or self.native_mask is None or self.anomaly_mask_error:return
+        if not self.prepared_input_eligible:return
+        try:validate_case(options.get('model_id','heart'),self.native_image,self.native_mask,self.native_heart_parts)
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self,'Missing or incompatible masks',str(exc));return
         if self.worker is not None and self.worker.isRunning():return
         self.processing_panel.show()
         self.log_box.clear()
@@ -1342,18 +1366,23 @@ class Viewer(QtWidgets.QMainWindow):
         self.sync_case_badge()
         self.anomaly_maps=result['maps']
         self.anomaly_reconstructions=result['reconstructions']
-        self.anomaly_map_choice.setCurrentIndex(0)
-        self.set_reconstruction(result['reconstruction'],'Diffusion mean reconstruction',result['reconstruction_metadata'],run_metadata=self.anomaly_run_metadata)
-        self.set_error_map(result['error'],'Diffusion mean absolute error',result['error_metadata'])
+        self.configure_anomaly_results(result['report'])
+        self.anomaly_map_choice.setCurrentIndex(1)
+        editing=run_type(result['report'])=='effusion_inpainting'
+        self.set_reconstruction(result['reconstruction'],'Effusion inpainting · mean composite' if editing else 'Diffusion mean reconstruction',result['reconstruction_metadata'],run_metadata=self.anomaly_run_metadata)
+        self.set_error_map(result['error'],'Inpainting composite change · pericardium' if editing else 'Diffusion mean absolute error · pericardium',result['error_metadata'])
         self.tabs.setCurrentIndex(0)
-        self.case_state.setText('Frozen-model error map')
+        self.case_state.setText('Mask-guided inpainting' if editing else 'Frozen-model error map')
         report=result['report']
-        model_kind='Mask-conditioned diffusion · 7 heart masks' if report.get('conditioning_method')=='channel_concatenation' else 'Diffusion (earlier model)'
-        model_note=f'{model_kind} · epoch {report.get("epoch","unknown")} · {run_summary(report)}'
+        model_note=f'{run_summary(report)} · checkpoint epoch {report.get("epoch","unknown")}'
         self.current_results_dir=result['run_dir']
         self.open_results_button.setEnabled(True);self.open_results_button.setToolTip(result['run_dir'])
         self.processing_panel.show()
         self.result_info.setText('Anomaly results: '+result['run_dir']+'\n'+model_note)
+        if editing:
+            model_note+='\nMask-guided editing: outside-edit preservation is enforced. Generated tissue is not healthy ground truth.'
+            if result['report'].get('message'):model_note+='\n'+result['report']['message']
+            self.result_info.setText('Anomaly results: '+result['run_dir']+'\n'+model_note)
         self.log_box.appendPlainText(model_note)
         self.anomaly_section.set_expanded(True)
         self.progress_bar.setRange(0,1);self.progress_bar.setValue(1)
@@ -1374,12 +1403,25 @@ class Viewer(QtWidgets.QMainWindow):
         self.log_box.appendPlainText(message)
         self.process_status.setText('Anomaly inference cancelled — partial results retained')
 
+    def configure_anomaly_results(self,report):
+        editing=run_type(report)=='effusion_inpainting'
+        choices=[('error','Inpainting composite change · full map' if editing else 'Diffusion error · full map'),
+                 ('error_pericardium','Inpainting composite change · pericardium' if editing else 'Diffusion error · pericardium'),
+                 ('ae_error','Autoencoder baseline error'),('variability','Seed variability · pericardium')]
+        for key,title in [('error_edit','Inpainting composite change · edit region'),('raw_error','Raw model error · pericardium')]:
+            if key in self.anomaly_maps and (key!='raw_error' or 'raw_reconstruction' in self.anomaly_reconstructions):choices.append((key,title))
+        self.anomaly_map_choice.blockSignals(True);self.anomaly_map_choice.clear()
+        self.anomaly_map_choice.addItems([title for key,title in choices]);self.anomaly_map_keys=[key for key,title in choices]
+        self.anomaly_map_choice.setCurrentIndex(1);self.anomaly_map_choice.blockSignals(False)
+        self.anomaly_map_choice.setToolTip('Composite copies the input outside the edit region. Raw model error pairs with the uncomposited diffusion output.' if editing else 'Select a generated error map and its corresponding reconstruction.')
+
     def load_anomaly_map(self,index):
-        keys=['error','error_pericardium','ae_error','variability']
-        path=self.anomaly_maps.get(keys[index])
+        if not 0<=index<len(self.anomaly_map_keys):return
+        key=self.anomaly_map_keys[index]
+        path=self.anomaly_maps.get(key)
         if not path or (self.worker is not None and self.worker.isRunning()):return
         self.set_busy(True)
-        reconstruction=self.anomaly_reconstructions['ae_reconstruction' if index==2 else 'reconstruction']
+        reconstruction=self.anomaly_reconstructions['raw_reconstruction' if key=='raw_error' else 'ae_reconstruction' if key=='ae_error' else 'reconstruction']
         self.worker=AnomalyMapLoader(path,reconstruction,self.image,self)
         self.worker.loaded.connect(self.anomaly_selection_loaded)
         self.worker.failed.connect(self.show_error)
@@ -1387,8 +1429,12 @@ class Viewer(QtWidgets.QMainWindow):
         self.worker.start()
 
     def anomaly_selection_loaded(self,result):
-        self.set_reconstruction(result['reconstruction'],'Matching reconstruction',result['reconstruction_metadata'],
-                                run_metadata=self.anomaly_run_metadata,baseline=self.anomaly_map_choice.currentIndex()==2)
+        selected=self.anomaly_map_keys[self.anomaly_map_choice.currentIndex()]
+        title='Inpainting raw model reconstruction' if selected=='raw_error' else 'Effusion inpainting · mean composite' if run_type(self.anomaly_run_metadata)=='effusion_inpainting' and selected!='ae_error' else 'Matching reconstruction'
+        metadata=dict(self.anomaly_run_metadata)
+        if selected=='raw_error':metadata['display_output']='raw_model'
+        self.set_reconstruction(result['reconstruction'],title,result['reconstruction_metadata'],
+                                run_metadata=metadata,baseline=self.anomaly_map_choice.currentIndex()==2)
         self.set_error_map(result['error'],result['name'],result['error_metadata'])
         self.tabs.setCurrentIndex(0)
 
@@ -1546,13 +1592,12 @@ class Viewer(QtWidgets.QMainWindow):
         self.anatomy_controls.import_button.setEnabled(not busy and self.image is not None)
         self.volume_view.anatomy_controls.import_button.setEnabled(not busy and self.image is not None)
         self.remove_error.setEnabled(not busy and self.error_state.array is not None)
-        ready=self.prepared_input_eligible and self.native_mask is not None and not self.anomaly_mask_error
+        ready=self.prepared_input_eligible and self.native_mask is not None
         self.anomaly_button.setEnabled(bool(not busy and self.prepared_input_eligible))
         self.run_anomaly_after_prepare.setEnabled(bool(not busy and self.prepared_input_eligible))
         self.anomaly_map_choice.setEnabled(not busy and bool(self.anomaly_maps))
-        self.anomaly_hint.setText('Ready · prepared CT, pericardium and 7/7 heart masks · new mask-conditioned model.' if ready else
-            ('Prepare or open a normalized 208³ CT at 1 mm and import its pericardium mask.'
-             if not self.prepared_input_eligible or self.native_mask is None else self.anomaly_mask_error))
+        self.anomaly_hint.setText('Choose v1 or v2 (7 heart masks), or heart + effusion (8 masks). Required masks are checked before running.' if ready else
+            ('Load a nonconstant normalized 208³ CT at 1 mm.' if not self.prepared_input_eligible else 'Import the prepared pericardium for error scoring. Other masks depend on the selected model.'))
         self.anomaly_button.setToolTip('View saved runs, or start a new run. '+self.anomaly_hint.text())
         self.run_anomaly_after_prepare.setToolTip(self.anomaly_button.toolTip())
         if hasattr(self,'inspector'):self.inspector.sync()
@@ -1599,13 +1644,14 @@ class Viewer(QtWidgets.QMainWindow):
         self.native_image=sitk.Image(native_image if native_image is not None else image)
         self.native_mask=None
         self.native_heart_parts={}
-        self.anomaly_mask_error='Prepare or import all seven heart masks.'
         values=sitk.GetArrayViewFromImage(self.native_image)
-        self.prepared_input_eligible=(self.native_image.GetSize()==(208,208,208)
+        self.prepared_input_eligible=bool(self.native_image.GetSize()==(208,208,208)
             and np.allclose(self.native_image.GetSpacing(),(1,1,1),rtol=0,atol=1e-5)
             and np.isfinite(values).all() and values.min()>=0 and values.max()<=1 and values.max()>values.min())
         self.anomaly_maps={}
         self.anomaly_reconstructions={}
+        self.configure_anomaly_results({})
+        self.anomaly_map_choice.setCurrentIndex(1)
         self.anomaly_map_choice.setEnabled(False)
         self.image, self.array = image, array
         self.volume_view.set_volume(image,array)

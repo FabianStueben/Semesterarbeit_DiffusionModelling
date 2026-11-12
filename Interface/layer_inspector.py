@@ -3,9 +3,11 @@ import re
 from PySide6 import QtCore,QtGui,QtWidgets
 import numpy as np
 from palettes import paint_gradient
+from anatomy import EffusionControls
+from anatomy_data import HEART_PARTS
 from ui_theme import AdaptiveStack,icon,label
 
-TITLES={'ct':'CT volume','error':'Error map','anatomy':'Heart parts','mask':'Pericardium',
+TITLES={'ct':'CT volume','error':'Error map','anatomy':'Heart parts','effusion':'Pericardial effusion','mask':'Pericardium',
         'tools':'View tools','results':'Reconstruction & runs'}
 
 
@@ -67,11 +69,11 @@ class LayerInspector(QtCore.QObject):
         self.add_button.setAccessibleName('Import layer');self.add_button.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
         self.import_menu=QtWidgets.QMenu(self.add_button);self.import_actions=[]
         for title,slot in [('Error map',lambda:viewer.choose_scalar('error')),('Pericardium mask',viewer.choose_mask),
-                           ('Heart masks folder',viewer.choose_anatomy),('Reconstruction',lambda:viewer.choose_scalar('reconstruction'))]:
+                           ('Heart masks folder',viewer.choose_anatomy),('Effusion mask',viewer.choose_effusion),('Reconstruction',lambda:viewer.choose_scalar('reconstruction'))]:
             self.import_actions.append(self.import_menu.addAction(title,slot))
         self.add_button.setMenu(self.import_menu);header.addWidget(self.add_button);layers.addLayout(header)
         self.rows={}
-        for key in ('ct','error','anatomy','mask'):
+        for key in ('ct','error','anatomy','effusion','mask'):
             row=LayerRow(key,self.select,self.toggle);self.rows[key]=row;layers.addWidget(row)
         tools=QtWidgets.QHBoxLayout();layers.addLayout(tools)
         self.view_tools=QtWidgets.QPushButton('View tools');self.view_tools.setObjectName('segmentButton')
@@ -94,6 +96,15 @@ class LayerInspector(QtCore.QObject):
             for key,section in sources[mode].items():
                 page,layout=self.page(key,mode);layout.addWidget(section.take_body());layout.addStretch(1)
                 stack.addWidget(page);self.pages[mode,key]=page
+        self.effusion_controls={}
+        for mode in (0,1):
+            page,layout=self.page('effusion',mode)
+            controls=EffusionControls(viewer.anatomy_state,'3d' if mode else '2d')
+            controls.import_requested.connect(viewer.choose_effusion)
+            controls.remove_requested.connect(viewer.clear_effusion)
+            layout.addWidget(controls);layout.addStretch(1)
+            self.stacks[mode].addWidget(page);self.pages[mode,'effusion']=page
+            self.effusion_controls[mode]=controls
         page,layout=self.page('tools',1)
         for section in (v3.clipping_section,v3.focus_section,v3.camera_section,v3.renderer_section):
             layout.addWidget(section)
@@ -203,6 +214,15 @@ class LayerInspector(QtCore.QObject):
         if key=='ct':(v.volume_view.show_ct if mode=='3d' else v.show_ct_2d).setChecked(checked)
         elif key=='mask':(v.volume_view.show_surface if mode=='3d' else v.show_mask).setChecked(checked)
         elif key=='error':v.error_state.update('visible'+mode,checked)
+        elif key=='effusion':
+            state=v.anatomy_state
+            if checked and not state.visible.get('pericardial_effusion',True):
+                # Older scenes used a shared part-selection flag. Preserve the
+                # other view's hidden appearance when enabling this view only.
+                state.show_effusion2d=state.show_effusion3d=False
+            if checked:state.visible['pericardial_effusion']=True
+            setattr(state,'show_effusion'+mode,bool(checked))
+            state.changed.emit('style')
         elif key=='anatomy':
             setattr(v.anatomy_state,'show'+mode,checked);v.anatomy_state.changed.emit('style')
         self.sync()
@@ -211,11 +231,16 @@ class LayerInspector(QtCore.QObject):
         v=self.v;mode='3d' if self.tab==1 else '2d';busy=bool(getattr(v,'ui_busy',False))
         visible=dict(ct=(v.volume_view.show_ct if mode=='3d' else v.show_ct_2d).isChecked(),
                      mask=(v.volume_view.show_surface if mode=='3d' else v.show_mask).isChecked(),
-                     error=getattr(v.error_state,'visible'+mode),anatomy=getattr(v.anatomy_state,'show'+mode))
+                     error=getattr(v.error_state,'visible'+mode),anatomy=getattr(v.anatomy_state,'show'+mode),
+                     effusion=v.anatomy_state.layer_visible('pericardial_effusion',mode))
         available=dict(ct=v.array is not None,mask=v.mask_array is not None,
-                       error=v.error_state.array is not None,anatomy=bool(v.anatomy_state.arrays))
+                       error=v.error_state.array is not None,anatomy=any(k in v.anatomy_state.arrays for k in HEART_PARTS),
+                       effusion='pericardial_effusion' in v.anatomy_state.arrays)
         for key,row in self.rows.items():
             row.button.setEnabled(not busy);row.sync(self.selected[self.tab]==key,visible[key],available[key] and not busy)
+        for controls in self.effusion_controls.values():
+            controls.setEnabled(not busy)
+            controls.import_button.setEnabled(v.image is not None and not busy)
         for action in self.import_actions:action.setEnabled(v.image is not None and not busy)
         self.add_button.setEnabled(v.image is not None and not busy)
         self.import_button.setEnabled(v.image is not None and not busy)
@@ -240,6 +265,7 @@ class LayerInspector(QtCore.QObject):
         p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing);p.setPen(QtCore.Qt.PenStyle.NoPen)
         for i,color in enumerate(('#6599ED','#E76573','#77BD76')):p.setBrush(QtGui.QColor(color));p.drawEllipse(1+i*11,8,9,9)
         p.end();self.rows['anatomy'].swatch.setPixmap(pix)
+        self.rows['effusion'].swatch.setPixmap(icon('effusion','#E4D154',24).pixmap(24,24))
         self.rows['mask'].swatch.setPixmap(icon('pericardium',size=24).pixmap(24,24))
 
     def snapshot(self):

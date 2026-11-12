@@ -42,15 +42,14 @@ cancel controls. The workspace appears when the prepared result loads. Errors or
 cancellation keep the processing page/log available with Back to setup; successful
 batch cases remain available through Batch queue / results.
 
-This patch prepares effusion data for the upcoming model. The current inference
-model still uses the existing seven heart-mask channels; it is not silently
-changed into the future effusion-conditioned model. Native effusion masks and
-scene data remain available for visualization and subsequent integration.
+The anomaly dialog offers v1 and v2, both conditioned on seven heart masks,
+and Heart + effusion masks, conditioned on eight masks. Each uses its
+own matching checkpoint, frozen autoencoder, manifest and latent scaling.
 
 ## Layers and inspector
 
-The workspace now follows the Layers + inspector design. The four pinned rows are
-CT volume, Error map, Heart parts and Pericardium. Select a row to see only that
+The workspace now follows the Layers + inspector design. The five pinned rows are
+CT volume, Error map, Heart parts, Pericardial effusion and Pericardium. Select a row to see only that
 layer's controls; its eye button controls visibility in the current 2D or 3D view.
 Use the + button or top Import menu to load a layer. Open scan offers NIfTI and
 DICOM, Prepare starts the existing preparation workflow, and Save scene uses the
@@ -314,33 +313,73 @@ The scene contains medical image data and may be similar in size to the loaded v
 
 ## Generate maps with your frozen models
 
-1. Use Prepare with the default required heart parts. After the normalized CT, pericardium and seven heart masks load, click the pinned Run anomaly detection button. For an existing case, open its normalized CT, import its pericardium with Import → Pericardium mask, then use Heart parts → Import heart masks… to select `prepared/<scan>/heartchambers_highres/` (or the folder of masks prepared by script 3b/3c). Results contains the generated-map choices.
-2. Select Training Python from your existing training environment, normally `/home/fabianst/.venv/bin/python` or your project `.venv/bin/python`. Keep using `.venv-interface` for the viewer itself.
-3. Select the matching frozen autoencoder and NEW diffusion checkpoint. The default is `data/diffusion_training/combined_mask_conditioned_2020_2021_v2/best.pt`; the epoch is read from the checkpoint, not hard-coded. Old unconditioned checkpoints are rejected. Model and export selections are remembered separately for each experiment so old saved paths cannot silently replace the new defaults.
-4. Select `data/diffusion_inputs/combined_mask_conditioned_2020_2021_v2` as the Conditioned export folder (the matching script 7e output). It must contain the unchanged `conditioned_manifest.json` and `latent_scaling.json`. The frozen AE path is filled from `checkpoint_relative` if its field is empty; an explicitly relocated AE is accepted only when its checksum matches. These metadata verify the exact model pair and scaling; patient inference does not require the training NPZ arrays or original training scans. Do not use the old v1 export/scaling with the expanded v2 checkpoint.
-5. Run anomaly detection first shows this CT's previous runs, including timestep, seeds, model epoch/checksum, date and status. Choose View selected run to load saved maps without CUDA, model files or a complete mask set. Choose New run… to select models and a different timestep. Inference settings defaults to timestep 250 and seeds 42, 123, 456; expand that section to change them. The timestep remains limited to the trained range 1–999. Each new run is separate; an existing result is never silently overwritten or reused just because its timestep matches.
+1. Open a prepared normalized 208³ CT at 1 mm and its prepared pericardium. Use
+   Prepare CT & masks to generate the other masks, or import the matching prepared
+   heart-parts/effusion masks for this CT. Pericardium is used for scoring in every
+   model. Both v1 and v2 require the seven heart masks.
+2. Run anomaly detection opens this CT's saved runs. **Run type** distinguishes
+   standard reconstruction from effusion inpainting. The **Model** column replaces
+   Epoch; Checkpoint shows its short hash. Model names and experiment folder names
+   distinguish runs, including previous runs whose reports recorded the checkpoint
+   path or structures. Unknown legacy models are labelled as unknown rather than
+   inferred from an epoch. Viewing saved results needs no CUDA or complete mask set.
+3. Choose New run… and select the model. New installations default to the effusion
+   model; your last accepted choice is remembered. Missing, empty or misaligned
+   required masks are reported before running. Heart masks must be nonempty;
+   **effusion may be empty but must exist**. Overlay visibility does not affect inputs.
+4. Use Training Python from your existing CUDA training environment (normally
+   `/home/fabianst/.venv/bin/python`); keep `.venv-interface` for the viewer. Each
+   choice restores its own checkpoint, export folder and frozen AE paths. The AE
+   path comes from the matching export manifest. Browsing to another export updates
+   the AE field; a relocated AE is accepted only when its SHA256 matches.
+5. Generate anomaly maps. The inference section defaults to timestep 250 and seeds
+   42, 123, 456. The trained scheduler has 1000 levels (allowed starting levels
+   1–999). Every run gets a separate model-named timestamped folder in this CT's
+   anomaly folder. Same-timestep runs from different models stay distinguishable.
 
-To change the default run later, edit only `EXPERIMENT` near the top of `Interface/mask_conditioning.py`. This one name selects both `data/diffusion_training/<EXPERIMENT>/best.pt` and `data/diffusion_inputs/<EXPERIMENT>/`. Alternatively, choose a different checkpoint and its matching export in the anomaly dialog; those selections are remembered for that experiment. Existing run history and scenes are not changed. Reports record the actual selected checkpoint's parent-folder name and epoch.
+The central registry is `Interface/model_profiles.py`. All checkpoint defaults are
+`data/diffusion_training/<experiment>/best.pt`; matching exports default to
+`data/diffusion_inputs/<experiment>/`.
+When available, the trainer's `run_config.json` supplies its recorded latent folder.
 
-The run/history button is available for a nonconstant normalized 208³ CT at 1 mm. Generating a NEW run additionally requires the pericardium and all seven nonempty binary heart masks on the exact native CT grid. The status identifies missing, empty or misaligned parts. Without these inputs, the history dialog still allows viewing saved results and disables New run. Import prepared masks rather than original-resolution segmentations. Geometry checks cannot establish patient identity: always use masks from the same CT.
+| Model choice | Experiment folder | Diffusion inputs | Conditioning |
+| --- | --- | --- | --- |
+| v1 | `combined_mask_conditioned_v1` | 11 | CT latent + 7 heart masks |
+| v2 | `combined_mask_conditioned_2020_2021_v2` | 11 | CT latent + 7 heart masks |
+| Heart + effusion masks | `combined_mask_effusion_2014_2019_v1` | 12 | CT latent + 7 heart masks + effusion last |
+
+All three choices use `conditioned_manifest.json` and `latent_scaling.json` from
+that experiment's export. v1 and v2 both require eleven model input channels;
+the effusion model requires twelve. Checkpoint, channel order, frozen AE and
+scaling checks reject mismatched files. No training arrays are needed for inference.
+Saved v1/v2 results are labelled by their known experiment folder, including old
+reports that used the generic Heart masks label. The former misidentified
+No mask conditioning choice now maps to v1; its incorrect four-channel defaults
+are not restored.
+
+The run/history button remains available for eligible CTs even if masks are
+missing, so you can view old results or choose a model with fewer requirements.
+Generating a run validates exactly the selected requirements; a missing mask is
+never substituted by an invented zero mask. Use masks from the same CT: geometry
+checks alone cannot prove patient identity.
 
 The native prepared CT and heart masks are retained separately from the LPS display copy. Inference never uses a screen-oriented or oblique display reformat. Scene saves now also embed native heart masks; reopening a new scene preserves them for inference without the original mask folders. Older scenes containing only display masks support inference if their display and native grids are identical; otherwise reimport the prepared heart masks.
 
-Mask conditioning matches scripts 7d/8b and the new 9b/10: mean occupancy of each 4³ block produces seven 52³ channels, with the same float16-to-float32 round trip. Channel order is myocardium, left atrium, left ventricle, right atrium, right ventricle, aorta, pulmonary artery. These seven unchanged channels concatenate with the four noisy CT latent channels at every denoising step (11 inputs, four predicted-noise outputs). Masks are not intersected with the pericardium. Part visibility, opacity, CT windows and 3D clipping affect visualization only. Pericardial effusion is displayed independently and is not fed to this model.
+Seven-mask conditioning matches scripts 7d/8b and 9b/10: mean occupancy of each 4³ block produces seven 52³ channels, with the same float16-to-float32 round trip. Channel order is myocardium, left atrium, left ventricle, right atrium, right ventricle, aorta, pulmonary artery. These seven unchanged channels concatenate with the four noisy CT latent channels at every denoising step (11 inputs, four predicted-noise outputs). Masks are not intersected with the pericardium. Part visibility, opacity, CT windows and 3D clipping affect visualization only. The effusion model matches 7f/8c and appends pericardial_effusion as channel eight (12 diffusion inputs). Only selected masks are copied into run inputs and sent to inference; masks stay clean, unscaled and unchanged during denoising.
 
 The background process performs the same inference operations as `10_evaluate_pathological_cases.py`: load the frozen AE and saved diffusion inference weights (EMA when saved that way), verify AE SHA256, architecture, export signature, latent shape and scale; encode the AE posterior mean; multiply the raw latent by the saved scale exactly once; add seeded noise; run every DDIM step from the selected timestep down to zero using the saved 1000-step scheduler and eta 0; divide by the scale exactly once before AE decoding. Both models use eval/inference mode with gradients disabled. No training or checkpoint changes occur. Recognized IRM IDs use the same per-patient seed hash as script 10; unnamed scans use a stable image-content ID.
 
-The completion panel and log confirm the checkpoint epoch and seven-mask conditioning.
+The completion panel, comparison tab and log identify the model and timestep; reports retain checkpoint epochs/hashes for provenance.
 
-The Reconstruction comparison tab displays the run's noise timestep, seeds and diffusion epoch above the linked slices. This information follows the selected run and survives scene saving/loading. Selecting the AE baseline explicitly identifies it as having no diffusion steps, with its parent run's timestep. A manually imported reconstruction without run metadata shows “timestep unknown” rather than retaining an earlier run's value.
+The Reconstruction comparison tab displays the run's noise timestep, seeds and model name above the linked slices. This information follows the selected run and survives scene saving/loading. Selecting the AE baseline explicitly identifies it as having no diffusion steps, with its parent run's timestep. A manually imported reconstruction without run metadata shows “timestep unknown” rather than retaining an earlier run's value.
 
-On completion, the diffusion mean reconstruction becomes available in Reconstruction comparison, and the full mean absolute error map overlays the original CT. This score is the average of individual seeds' absolute residuals, rather than the absolute residual of the averaged reconstruction. In 3D, the existing mask-exclusion toggle can filter the full map. Generated maps in the Anomaly detection section switches between full diffusion error, pericardium-only diffusion error, AE baseline error and pericardium seed variability, with the corresponding reconstruction loaded for comparison. Seed variability is descriptive, not calibrated uncertainty.
+On completion or when opening a saved anomaly run, the diffusion mean reconstruction becomes available in Reconstruction comparison, and Diffusion error · pericardium is selected and loaded by default. The full error map remains available in Generated maps. This score is the average of individual seeds' absolute residuals, rather than the absolute residual of the averaged reconstruction. In 3D, the existing mask-exclusion toggle can filter the full map. Generated maps in the Anomaly detection section switches between full diffusion error, pericardium-only diffusion error, AE baseline error and pericardium seed variability, with the corresponding reconstruction loaded for comparison. Seed variability is descriptive, not calibrated uncertainty.
 
 Progress follows actual reverse steps. Cancel stops the separate inference process and retains partial files; failures preserve the currently displayed scan and overlays. Open results opens the current inference folder. You can rerun with different settings; every run has a new timestamp/unique ID.
 
 For a case prepared by the interface, all new anomaly inputs, maps, reports and logs are saved inside that case:
 
-`Interface_Results/<CT-case-folder>/anomaly/t0700_<timestamp>_<unique-id>/`
+`Interface_Results/<CT-case-folder>/anomaly/heart_effusion_t0700_<timestamp>_<unique-id>/`
 
 Opening an existing prepared CT in that case also finds the same location. Loose CT files without an interface case folder use `<CT-file-directory>/anomaly/<CT-file-stem>/t0700_<timestamp>_<unique-id>/`. The destination is displayed in both dialogs and is fixed to the loaded case. Scenes retain their case location; when original paths are unavailable, new runs use a scan-named folder under Interface_Results.
 
@@ -352,7 +391,7 @@ Previous runs in the former global `Interface_Results/anomaly/` directory (or th
 - `outputs/mean_absolute_error_pericardium.nii.gz`: the same score restricted to the full pericardium, including its boundary.
 - `outputs/autoencoder_only_reconstruction.nii.gz`, `autoencoder_only_error.nii.gz`, `autoencoder_only_error_pericardium.nii.gz`: AE-only comparison.
 - `outputs/seed_variability_std_pericardium.nii.gz`: population standard deviation across seed reconstructions inside the mask.
-- `inputs/`: exact native prepared CT, pericardium and all seven conditioning masks.
+- `inputs/`: exact native prepared CT, pericardium and only the selected conditioning masks (7 or 8).
 - `outputs/run_report.json`, `run.json`, `inference.log`: model epoch/hashes, conditioning method and channel order, pooled-condition hash, input-mask hashes, settings, native geometry, status, metrics, generated paths and processing log.
 
 These are exploratory reconstruction-error maps, not disease probabilities or automatic diagnoses. No validation-reference threshold is silently applied. The viewer allows inspection of known training/validation/test cases and records recognized split membership; an interactive viewer run is not a held-out detection evaluation. Existing cohort evaluation scripts and source scans are unchanged.
@@ -364,8 +403,8 @@ heart masks. Each part keeps its anatomy color. A cyan scan plane sweeps through
 the slowly rotating, translucent surfaces. This shows the input segmentation;
 it is not a live reconstruction or a changing anomaly map.
 
-The side summary shows the requested noise timestep, seeds, seven-mask count and
-the checkpoint epoch once the backend confirms it. Metric cards display the actual
+The side summary shows the requested noise timestep, seeds, conditioning-mask count
+and selected model name. Metric cards display the actual
 reverse timestep, current seed and elapsed wall-clock time. Seed chips distinguish
 queued, denoising, decoding and completed reconstructions. The pipeline indicator
 follows input checks, encoding, denoising and saving. Denoising percentage counts
@@ -440,7 +479,7 @@ keeping heart structures enabled. When selected, its TotalSegmentator
 download on first use.
 This saves a separate binary `pericardial_effusion` label. The pericardium controls
 CT preparation and error scoring; the seven heart-part masks condition diffusion.
-Effusion is not an extra conditioning channel in the current trained model.
+Effusion is the eighth conditioning channel when Heart + effusion masks is selected; it is not sent to the other models.
 
 Two extra files appear in the same run folder:
 
@@ -597,3 +636,136 @@ elapsed timer, normal/1024×720 layout, Hide/Show, completion/failure/cancellati
 nonfatal preview failure, cached-result bypass, cleanup and unchanged model inputs.
 Model execution in this lifecycle test is simulated; conditioned inference's
 independent CPU DDIM numerical comparison passed with the new progress events.
+
+
+## Model selection update validation
+
+Validated the conditioned export schemas and checkpoint channel/provenance rejection,
+mask presence/binary/grid checks (including a valid empty effusion), exact channel
+order/pooling, isolated model paths and model-name history labels. Synthetic CPU
+inference exercises the real MONAI U-Net/DDIM branches with eleven and twelve
+inputs, and a lightweight test AE adapter, plus actual frozen-AE/U-Net state-dict loading
+with synthetic checkpoints, output geometry/history reload and
+worker input/command dispatch. Actual trained checkpoints and RTX 4090 inference
+must be checked on the workstation; they are not bundled with this interface.
+
+
+## Run-history boolean fix and v1/v2 correction
+
+The normalized CT eligibility flag is stored as a built-in Python bool, and the
+history dialog converts any incoming NumPy boolean before calling Qt.setEnabled.
+This fixes the numpy.bool TypeError when Run anomaly detection opens saved runs.
+Both v1 and v2 now use seven-mask conditioning, their respective matching exports
+and frozen AEs, and the short v1/v2 names in selection and saved-run history.
+Regression checks exercise both NumPy boolean values, the actual viewer-to-history
+path, model selection/mask gating and old-report naming. These do not require the
+user's checkpoints or a CUDA run.
+
+
+## Separate effusion layer and default result
+
+Pericardial effusion is a dedicated row in Layers, with its own eye toggle and
+contextual 2D/3D inspector. Effusion opacity and overall visibility are independent
+of Heart parts. Heart-part Show all / Hide all and opacity controls affect only the
+seven structures. Pericardial effusion no longer appears as a child of Heart parts.
+The effusion inspector can import a prepared binary NIfTI or remove just effusion;
+importing either mask group preserves the other group on the loaded CT. Empty
+predictions remain valid and are identified as empty. Display settings never
+remove or modify the native masks used for anomaly inference.
+
+Scenes save separate effusion opacity/visibility and the selected effusion page.
+Older scenes inherit their previous combined anatomy settings for effusion, so
+their initial appearance is preserved. Explicit generated-map choices in a saved
+scene are still restored. A newly completed or opened anomaly run defaults to the
+actual pericardium error image, not just the selector text; full-map inspection
+remains available.
+
+Checks cover separate 2D rendering and actual VTK surface styles, independent
+visibility/opacity, heart-only bulk controls, effusion import/remove/empty handling,
+scene roundtrip and older-scene loading, and loading the correct default error
+volume while retaining the explicit full-map option. Native OpenGL window embedding
+is excluded from headless QA.
+
+
+## Effusion inpainting as a separate run type
+
+Run anomaly detection → New run… → **Run type: Effusion inpainting** uses the
+same newest `combined_mask_effusion_2014_2019_v1/best.pt`, frozen autoencoder and
+matching conditioned export/scaling as the normal Heart + effusion masks choice.
+Paths are shared between these two methods, not copied to a separate model preset.
+The model selector locks to Heart + effusion masks in this mode. Both models stay
+frozen; no training or checkpoint changes occur. Standard reconstruction and the
+v1/v2 choices remain available by switching Run type back.
+
+The adapter uses the supplied `10b_inpaint_pericardial_effusion.py`: its read_case
+routine is unchanged and the masked DDIM loop has only an optional progress
+callback added. The original uploaded script is unchanged. The GUI adapter writes
+case-local files directly rather than using the batch folder-discovery routine.
+Checkpoint loading uses the viewer's existing checksum/export/architecture checks
+and respects the frozen AE selected for the newest experiment.
+
+The procedure matches the script:
+
+1. Intersect the effusion with pericardium + the existing 3-mm support buffer.
+2. Expand its edit region by 3 mm. Erase it with the median of unedited cardiac
+   intensities before encoding the context; this constant is not the final output.
+3. Pool the seven heart masks with the script's float32 occupancy calculation.
+   The eighth (effusion) condition channel is zero everywhere. The supplied effusion
+   mask guides editing rather than being preserved as clean conditioning.
+4. Pool the edit mask to latent resolution and add one latent-voxel halo (4 mm).
+5. Initialise the editable latent region from Gaussian noise at t999 and run all
+   1000 consecutive DDIM levels to zero, projecting known noised context outside
+   the latent edit at every level. Noise and patient/seed hashing match 10b.
+6. Decode; blend the generated tissue within the added margin (2 mm by default),
+   while the usable effusion region receives full generated weight. The composite
+   copies every original voxel outside the edit exactly.
+
+Inpainting settings exposes edit margin, latent halo, blend width and 1–5 resample
+rounds (default 1). More rounds repeat reverse/forward steps, so progress counts
+actual model calls: `999 × rounds + 1` per seed. Starting timestep is fixed at 999;
+the standard method's selected timestep is remembered separately. Empty effusion
+is valid: it produces unchanged original CT/zero change maps with an explicit
+skipped status and no diffusion sampling, plus the usual autoencoder baseline.
+
+These are segmentation-guided edits, not independent disease detection or proof
+of healthy replacement tissue. Outside-edit preservation is enforced by composition.
+The result description and comparison labels distinguish this from an unconstrained
+raw model reconstruction. Saving history records the method, selected checkpoint
+hash/epoch, masks, settings and known split memberships. Runs use a unique
+`heart_effusion_inpaint_t0999_<timestamp>_<id>` folder in this CT's anomaly folder.
+
+### Saved results
+
+Only final viewer volumes and reports are saved, along with the standard native
+CT/mask input snapshots used by all anomaly runs. Individual seed volumes, erased
+context CT, edit/blend intermediates and duplicate input images are not written to
+outputs. Seed metrics remain in run_report.json.
+
+The first four generated-map choices remain compatible with standard runs:
+composite change (full/pericardium), autoencoder baseline error and pericardium
+seed variability. **Composite change · pericardium** loads by default. Two extra
+choices are available when generated: edit-region change (paired with the mean
+composite) and raw-model pericardium error (paired with the mean raw reconstruction).
+The raw map is the absolute residual of the mean raw output, as in the uploaded
+script; the composite map averages per-seed absolute changes. Their definitions
+are recorded in the report. The AE baseline uses its own reconstruction.
+
+Nonempty runs save ten final NIfTI volumes: mean composite, mean raw output,
+AE baseline, composite full/pericardium/edit-region change maps, raw-model
+pericardium error, AE full/pericardium errors and pericardium seed variability.
+Empty runs omit the raw-model view, because no diffusion samples were generated.
+Scenes embed the final maps/reconstructions and retain their selected result.
+Older standard runs/scenes keep their four choices and load without models/CUDA.
+
+### Validation
+
+Verified read_case AST equality to the attachment and bitwise DDIM parity with
+10b over all 1000 levels at one and two resample rounds. Synthetic CPU inference
+uses the real MONAI scheduler, a lightweight AE/noise-prediction adapter and actual
+208³/52³ grids to check zeroed effusion conditioning, erased context, exact
+outside-edit preservation, seed averaging, output geometry and empty-mask skip.
+The lean final outputs match the full-save adaptation numerically. Also checked
+method/model path sharing and persistence, fixed-grid controls, mask warnings,
+worker command/input dispatch, early cancellation, method-aware saved history,
+raw/composite/AE pairing, extended scene roundtrip and older standard results.
+The user's trained checkpoint quality and CUDA execution need local verification.

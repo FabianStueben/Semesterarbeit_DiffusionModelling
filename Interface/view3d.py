@@ -116,7 +116,7 @@ class VolumeView(QtWidgets.QWidget):
         group.addWidget(self.show_surface)
         self.surface_opacity,_ = percentage(group,'Surface opacity',20)
         self.surface_opacity.valueChanged.connect(self.update_appearance)
-        self.anatomy_section = fold(controls,'Heart parts & effusion')
+        self.anatomy_section = fold(controls,'Heart parts')
         self.anatomy_controls = AnatomyControls(anatomy_state, '3d') if anatomy_state is not None else None
         if self.anatomy_controls is not None:
             self.anatomy_section.body_layout.addWidget(self.anatomy_controls)
@@ -501,8 +501,8 @@ class VolumeView(QtWidgets.QWidget):
         if self.anatomy_state is None: return
         state = self.anatomy_state
         for key, actor in self.anatomy_actors.items():
-            actor.SetVisibility(state.show3d and state.visible.get(key,True))
-            actor.GetProperty().SetOpacity(state.opacity3d)
+            actor.SetVisibility(state.layer_visible(key,'3d'))
+            actor.GetProperty().SetOpacity(state.layer_opacity(key,'3d'))
         self.render()
 
     def refresh_components(self):

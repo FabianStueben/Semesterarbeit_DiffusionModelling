@@ -12,6 +12,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 from anatomy_data import HEART_PARTS
 from mask_conditioning import PART_KEYS
 from ui_theme import label
+from model_profiles import profile
 
 
 def make_meshes(images,cancel=lambda:False):
@@ -217,13 +218,13 @@ class AnomalyPreview(QtWidgets.QWidget):
         details=QtWidgets.QVBoxLayout(summary);details.setContentsMargins(14,16,14,16)
         details.addWidget(label('Anomaly detection','fieldLabel',True))
         self.summary={}
-        for key,title in (('level','Noise timestep'),('seeds','Seeds'),('masks','Heart masks'),('epoch','Model epoch')):
+        for key,title in (('level','Noise timestep'),('seeds','Seeds'),('masks','Conditioning masks'),('model','Model')):
             details.addSpacing(12);details.addWidget(label(title,'fieldHint'))
             self.summary[key]=label('—','fieldLabel',True);details.addWidget(self.summary[key])
         details.addStretch(1);details.addWidget(label('Preview of the input anatomy, not a live reconstruction.','fieldHint',True))
         layout.addWidget(summary)
         content=QtWidgets.QVBoxLayout();content.setSpacing(8);layout.addLayout(content,1)
-        heading=QtWidgets.QHBoxLayout();heading.addWidget(label('Reconstructing healthy anatomy','heading'),1)
+        heading=QtWidgets.QHBoxLayout();self.heading=label('Reconstructing healthy anatomy','heading');heading.addWidget(self.heading,1)
         self.hide_button=QtWidgets.QPushButton('Hide animation');self.hide_button.setCheckable(True)
         self.hide_button.toggled.connect(self.toggle_animation);heading.addWidget(self.hide_button)
         content.addLayout(heading)
@@ -264,13 +265,15 @@ class AnomalyPreview(QtWidgets.QWidget):
 
     def begin(self,images,options):
         self.stop();self.generation+=1;generation=self.generation;self.active=True
+        editing=options.get('run_type')=='effusion_inpainting'
+        self.heading.setText('Inpainting the effusion region' if editing else 'Reconstructing healthy anatomy')
         self.level=int(options['noise_level']);self.seeds=list(options['seeds']);self.current_seed=0
         self.phase='inputs';self.done_seeds=set();self.started=self.last_tick=time.monotonic()
         self.pending_progress=None;self.last_presented=self.last_frame=0.
         self.target_fraction=self.display_fraction=0.;self.confirmed_done=self.confirmed_total=0
         self.canvas.mesh=None;self.canvas.message='Building your heart preview…';self.canvas.angle=.4;self.canvas.sweep=0.
         self.hide_button.setChecked(False)
-        for key,value in dict(level=self.level,seeds=', '.join(map(str,self.seeds[:3]))+(' …' if len(self.seeds)>3 else ''),masks='7 of 7',epoch='Checking…').items():self.summary[key].setText(str(value))
+        for key,value in dict(level=self.level,seeds=', '.join(map(str,self.seeds[:3]))+(' …' if len(self.seeds)>3 else ''),masks=str(len(profile(options.get('model_id','heart'))['structures'])),model=profile(options.get('model_id','heart'))['name']).items():self.summary[key].setText(str(value))
         self.summary['seeds'].setToolTip(', '.join(map(str,self.seeds)))
         self.metrics['timestep'].setText(f'— / {self.level}');self.metrics['seed'].setText(f'— of {len(self.seeds)}')
         self.metrics['elapsed'].setText('00:00');self.progress.setRange(0,0)
@@ -279,6 +282,9 @@ class AnomalyPreview(QtWidgets.QWidget):
         self.update_progress(dict(stage='Checking prepared inputs…',phase='inputs'))
         self.flush_progress()
         self.timer.start()
+        if not all(key in images for key in PART_KEYS):
+            self.canvas.message='Running without anatomical conditioning.\nProgress appears here as inference proceeds.'
+            self.canvas.update();return
         try:builder=MeshWorker(images,self)
         except Exception as exc:self.preview_failed(str(exc),generation);return
         self.builders.add(builder)
@@ -320,7 +326,7 @@ class AnomalyPreview(QtWidgets.QWidget):
         payload=self.pending_progress;self.pending_progress=None;self.last_presented=time.monotonic()
         self.phase=payload.get('phase',self.phase)
         self.set_text(self.stage,str(payload.get('stage','Running anomaly detection…')))
-        if 'epoch' in payload:self.set_text(self.summary['epoch'],str(payload['epoch']))
+        if 'model_name' in payload:self.set_text(self.summary['model'],str(payload['model_name']))
         if 'seed_index' in payload:
             self.current_seed=int(payload['seed_index'])
             self.set_text(self.metrics['seed'],f'{self.current_seed} of {len(self.seeds)}')
