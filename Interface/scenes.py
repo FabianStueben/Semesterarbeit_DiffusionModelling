@@ -94,6 +94,7 @@ def restore_camera(volume,state):
 def capture(viewer):
     # Finish edits before taking a consistent snapshot of data and controls.
     for spin in viewer.findChildren(QtWidgets.QAbstractSpinBox):spin.interpretText()
+    viewer.volume_view.flush_updates(render=False)
     state=viewer.error_state
     offsets=dict(viewer.sidebar_positions)
     if not viewer.sidebar_restoring:offsets[viewer.sidebar_tab]=viewer.settings_scroll.verticalScrollBar().value()
@@ -405,6 +406,7 @@ def apply(viewer,result):
         volume.build()
         restore_controls(volume,THREE_D,doc['three_d'])
         volume.update_appearance();volume.update_clip();volume.update_error_mask_status()
+        volume.flush_updates(render=False)
         restore_camera(volume,doc.get('camera'))
         if doc.get('built_settings') and any(doc['built_settings'][k]!=doc['three_d'][k] for k in ('backend','crop','inside_only')):
             volume.mark_stale()

@@ -1,5 +1,6 @@
 """Shared Qt styling and vector icons for the desktop interface."""
 from pathlib import Path
+from functools import lru_cache
 from PySide6 import QtCore, QtGui, QtWidgets
 
 ICONS = {
@@ -24,6 +25,7 @@ ICONS = {
 }
 
 
+@lru_cache(maxsize=128)
 def icon(kind, color='#3268DF', size=24):
     from PySide6 import QtSvg
     paths = ICONS.get(kind, ICONS['nifti'])

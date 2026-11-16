@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import SimpleITK as sitk
 from PySide6 import QtCore, QtGui, QtWidgets
-from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+from slice_canvas import SliceCanvas
 from matplotlib.figure import Figure
 from matplotlib.colors import ListedColormap
 from processing import run_pipeline, Cancelled
@@ -32,6 +32,7 @@ from mask_conditioning import PART_KEYS, same_grid
 from model_profiles import validate_case, model_label
 from batch_preparation import run_batch, BatchResultsDialog
 import scenes
+from display_updates import affects, slice_array
 from ui_theme import CompactSpinBox, SafeComboBox, fold, icon, brand_icon, label, field, percentage, LaunchCard, ElidedLabel, apply_theme, SlimSlider, AdaptiveStack
 
 
@@ -221,14 +222,20 @@ class PreparedCaseLoader(PipelineWorker):
 class SliceView(QtWidgets.QWidget):
     def __init__(self, name, plane, error_state=None, anatomy_state=None):
         super().__init__()
+        self._dirty=False
+        self._redraw_timer=QtCore.QTimer(self)
+        self._redraw_timer.setSingleShot(True);self._redraw_timer.setInterval(16)
+        self._redraw_timer.timeout.connect(self._redraw_now)
+        self._ct_key=self._mask_key=None
+        self._anatomy_rgba=self._error_rgba=None
         self.anatomy_state, self.anatomy_artist = anatomy_state, None
         if anatomy_state is not None:
-            anatomy_state.changed.connect(self.redraw)
+            anatomy_state.changed.connect(self.anatomy_changed)
         self.plane, self.array, self.artist = plane, None, None
         self.mask, self.mask_artist = None, None
         self.error_state, self.error_artist = error_state, None
         if error_state is not None:
-            error_state.changed.connect(self.redraw)
+            error_state.changed.connect(self.error_changed)
         self.mask_visible, self.mask_opacity = True, 0.35
         self.ct_visible = True
         self.volume_origin = (0.,0.,0.)
@@ -236,8 +243,8 @@ class SliceView(QtWidgets.QWidget):
         self.setObjectName('slicePanel')
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_StyledBackground,True)
         self.fig = Figure(facecolor='#101B29')
-        self.canvas = FigureCanvasQTAgg(self.fig)
         self.ax = self.fig.add_axes((0.02, 0.06, 0.96, 0.88))
+        self.canvas = SliceCanvas(self.fig,self.ax)
         self.ax.set_facecolor('black')
         self.ax.set_axis_off()
         self.title = QtWidgets.QLabel(name)
@@ -268,6 +275,24 @@ class SliceView(QtWidgets.QWidget):
         layout.addWidget(self.canvas,1)
         layout.addWidget(self.slider)
         self.name, self.level, self.width = name, 40, 350
+
+    def anatomy_changed(self,reason):
+        if affects(reason,'2d'):self.redraw()
+
+    def error_changed(self,reason):
+        if affects(reason,'2d'):self.redraw()
+
+    def redraw(self,*_):
+        self._dirty=True
+        if self.isVisible() and not self._redraw_timer.isActive():self._redraw_timer.start()
+
+    def showEvent(self,event):
+        super().showEvent(event)
+        if self._dirty:self.redraw()
+
+    def hideEvent(self,event):
+        self._redraw_timer.stop()
+        super().hideEvent(event)
 
     def scroll(self, event):
         if self.array is not None:
@@ -334,13 +359,17 @@ class SliceView(QtWidgets.QWidget):
         self.slider.setValue(array.shape[self.plane]//2)
         self.slider.blockSignals(False)
         self.slider.setEnabled(True)
+        self.canvas.clear_image_cache()
         self.ax.clear()
         self.ax.set_axis_off()
         self.artist = None
-        self.redraw()
+        self._ct_key=self._mask_key=None
+        self._anatomy_rgba=self._error_rgba=None
+        self._redraw_now(force=True)
 
     def set_mask(self, mask):
         self.mask = mask
+        self._mask_key=None
         self.redraw()
 
     def set_mask_style(self, visible, opacity):
@@ -351,9 +380,12 @@ class SliceView(QtWidgets.QWidget):
         self.level, self.width = level, width
         self.redraw()
 
-    def redraw(self, *_):
+    def _redraw_now(self, force=False):
         if self.array is None:
+            self._dirty=False
             return
+        if not force and not self.isVisible():return
+        self._dirty=False
         i = self.slider.value()
         sx, sy, sz = self.spacing
         if self.plane == 0:
@@ -362,6 +394,7 @@ class SliceView(QtWidgets.QWidget):
             data, aspect, origin, labels = self.array[:, i, :], sz/sx, 'lower', ('R','L','S','I')
         else:
             data, aspect, origin, labels = self.array[:, :, i], sz/sy, 'lower', ('A','P','S','I')
+        ct_key=(id(self.array),self.plane,i)
         if self.artist is None:
             self.artist = self.ax.imshow(data, cmap='gray', origin=origin,
                                          aspect=aspect, interpolation='nearest')
@@ -370,59 +403,60 @@ class SliceView(QtWidgets.QWidget):
             for label, px, py in zip(labels, (0.03,0.97,0.5,0.5), (0.5,0.5,0.97,0.03)):
                 self.ax.text(px, py, label, transform=self.ax.transAxes,
                              color='#62d7e7', ha='center', va='center', fontsize=11)
-        else:
+        elif self._ct_key!=ct_key:
             self.artist.set_data(data)
+        self._ct_key=ct_key
         self.artist.set_clim(self.level-self.width/2, self.level+self.width/2)
         self.artist.set_visible(self.ct_visible)
-        self.title.setText(f'{self.name}  |  {i+1} / {self.array.shape[self.plane]}')
+        text=f'{self.name}  |  {i+1} / {self.array.shape[self.plane]}'
+        if self.title.text()!=text:self.title.setText(text)
         axis=2-self.plane
         coordinate=self.volume_origin[axis]+i*self.spacing[axis]
-        self.position.setText(f'{"XYZ"[axis]} = {coordinate:.1f} mm')
+        text=f'{"XYZ"[axis]} = {coordinate:.1f} mm'
+        if self.position.text()!=text:self.position.setText(text)
         if self.mask is not None:
-            if self.plane == 0:
-                overlay = self.mask[i, :, :]
-            elif self.plane == 1:
-                overlay = self.mask[:, i, :]
-            else:
-                overlay = self.mask[:, :, i]
-            overlay = np.ma.masked_where(overlay == 0, overlay)
-            if self.mask_artist is None:
-                self.mask_artist = self.ax.imshow(
-                    overlay, cmap=ListedColormap(['#25e8a1']), vmin=0, vmax=1,
-                    origin=origin, aspect=aspect, interpolation='nearest', zorder=2)
-            else:
-                self.mask_artist.set_data(overlay)
-            self.mask_artist.set_alpha(self.mask_opacity)
-            self.mask_artist.set_visible(self.mask_visible and self.ct_visible)
+            visible=self.mask_visible and self.ct_visible
+            key=(id(self.mask),self.plane,i)
+            if visible and (self.mask_artist is None or self._mask_key!=key):
+                overlay=slice_array(self.mask,self.plane,i)
+                overlay=np.ma.masked_where(overlay==0,overlay)
+                if self.mask_artist is None:
+                    self.mask_artist=self.ax.imshow(overlay,cmap=ListedColormap(['#25e8a1']),vmin=0,vmax=1,
+                        origin=origin,aspect=aspect,interpolation='nearest',zorder=2)
+                else:self.mask_artist.set_data(overlay)
+                self._mask_key=key
+            if self.mask_artist is not None:
+                self.mask_artist.set_alpha(self.mask_opacity)
+                self.mask_artist.set_visible(visible)
         elif self.mask_artist is not None:
-            self.mask_artist.remove()
-            self.mask_artist = None
+            self.mask_artist.remove();self.mask_artist=None;self._mask_key=None
         anatomy = self.anatomy_state
-        if anatomy is not None and anatomy.arrays:
+        anatomy_visible=anatomy is not None and any(anatomy.layer_visible(key,'2d') for key in anatomy.arrays)
+        if anatomy_visible:
             rgba = anatomy.rgba(self.plane, i)
             if self.anatomy_artist is None:
                 self.anatomy_artist = self.ax.imshow(rgba, origin=origin, aspect=aspect,
                                                      interpolation='nearest', zorder=2.5)
-            else:
+            elif self._anatomy_rgba is not rgba:
                 self.anatomy_artist.set_data(rgba)
-            self.anatomy_artist.set_visible(any(anatomy.layer_visible(key,'2d') for key in anatomy.arrays))
+            self._anatomy_rgba=rgba
+            self.anatomy_artist.set_visible(True)
         elif self.anatomy_artist is not None:
-            self.anatomy_artist.remove()
-            self.anatomy_artist = None
+            self.anatomy_artist.set_visible(False)
         state = self.error_state
-        if state is not None and state.display_array is not None:
-            scores = np.take(state.display_array,i,axis=self.plane)
-            rgba = state.rgba(scores)
+        if state is not None and state.display_array is not None and state.visible2d:
+            rgba = state.slice_rgba(self.plane,i)
             if self.error_artist is None:
                 self.error_artist = self.ax.imshow(rgba,origin=origin,aspect=aspect,
                                                    interpolation='nearest',zorder=3)
-            else:
+            elif self._error_rgba is not rgba:
                 self.error_artist.set_data(rgba)
+            self._error_rgba=rgba
             self.error_artist.set_visible(state.visible2d)
         elif self.error_artist is not None:
-            self.error_artist.remove()
-            self.error_artist = None
-        self.canvas.draw_idle()
+            self.error_artist.set_visible(False)
+        if self.isVisible():self.canvas.draw_idle()
+        else:self._dirty=True
 
 
 class ComparisonView(QtWidgets.QWidget):
@@ -1369,10 +1403,10 @@ class Viewer(QtWidgets.QMainWindow):
         self.configure_anomaly_results(result['report'])
         self.anomaly_map_choice.setCurrentIndex(1)
         editing=run_type(result['report'])=='effusion_inpainting'
-        self.set_reconstruction(result['reconstruction'],'Effusion inpainting · mean composite' if editing else 'Diffusion mean reconstruction',result['reconstruction_metadata'],run_metadata=self.anomaly_run_metadata)
-        self.set_error_map(result['error'],'Inpainting composite change · pericardium' if editing else 'Diffusion mean absolute error · pericardium',result['error_metadata'])
+        self.set_reconstruction(result['reconstruction'],('Combined diffusion mean reconstruction' if result['report'].get('composition_version')==2 else 'Effusion inpainting · mean composite') if editing else 'Diffusion mean reconstruction',result['reconstruction_metadata'],run_metadata=self.anomaly_run_metadata)
+        self.set_error_map(result['error'],('Combined diffusion error · pericardium' if result['report'].get('composition_version')==2 else 'Inpainting composite change · pericardium') if editing else 'Diffusion mean absolute error · pericardium',result['error_metadata'])
         self.tabs.setCurrentIndex(0)
-        self.case_state.setText('Mask-guided inpainting' if editing else 'Frozen-model error map')
+        self.case_state.setText(('Combined reconstruction error' if result['report'].get('composition_version')==2 else 'Mask-guided inpainting') if editing else 'Frozen-model error map')
         report=result['report']
         model_note=f'{run_summary(report)} · checkpoint epoch {report.get("epoch","unknown")}'
         self.current_results_dir=result['run_dir']
@@ -1380,7 +1414,7 @@ class Viewer(QtWidgets.QMainWindow):
         self.processing_panel.show()
         self.result_info.setText('Anomaly results: '+result['run_dir']+'\n'+model_note)
         if editing:
-            model_note+='\nMask-guided editing: outside-edit preservation is enforced. Generated tissue is not healthy ground truth.'
+            model_note+=('\nCombined reconstruction: surrounding CT comes from full diffusion reconstruction; effusion is replaced by mask-guided inpainting.' if report.get('composition_version')==2 else '\nMask-guided editing: outside-edit preservation is enforced. Generated tissue is not healthy ground truth.')
             if result['report'].get('message'):model_note+='\n'+result['report']['message']
             self.result_info.setText('Anomaly results: '+result['run_dir']+'\n'+model_note)
         self.log_box.appendPlainText(model_note)
@@ -1405,15 +1439,16 @@ class Viewer(QtWidgets.QMainWindow):
 
     def configure_anomaly_results(self,report):
         editing=run_type(report)=='effusion_inpainting'
-        choices=[('error','Inpainting composite change · full map' if editing else 'Diffusion error · full map'),
-                 ('error_pericardium','Inpainting composite change · pericardium' if editing else 'Diffusion error · pericardium'),
+        combined=editing and report.get('composition_version')==2
+        choices=[('error',('Combined diffusion error · full map' if combined else 'Inpainting composite change · full map') if editing else 'Diffusion error · full map'),
+                 ('error_pericardium',('Combined diffusion error · pericardium' if combined else 'Inpainting composite change · pericardium') if editing else 'Diffusion error · pericardium'),
                  ('ae_error','Autoencoder baseline error'),('variability','Seed variability · pericardium')]
-        for key,title in [('error_edit','Inpainting composite change · edit region'),('raw_error','Raw model error · pericardium')]:
+        for key,title in [('error_edit','Combined diffusion error · edit region' if combined else 'Inpainting composite change · edit region'),('raw_error','Raw model error · pericardium')]:
             if key in self.anomaly_maps and (key!='raw_error' or 'raw_reconstruction' in self.anomaly_reconstructions):choices.append((key,title))
         self.anomaly_map_choice.blockSignals(True);self.anomaly_map_choice.clear()
         self.anomaly_map_choice.addItems([title for key,title in choices]);self.anomaly_map_keys=[key for key,title in choices]
         self.anomaly_map_choice.setCurrentIndex(1);self.anomaly_map_choice.blockSignals(False)
-        self.anomaly_map_choice.setToolTip('Composite copies the input outside the edit region. Raw model error pairs with the uncomposited diffusion output.' if editing else 'Select a generated error map and its corresponding reconstruction.')
+        self.anomaly_map_choice.setToolTip('Combined reconstruction uses full diffusion output outside the edit; effusion replacement is blended inside. Errors compare the combined output against the original CT.' if combined else 'Composite copies the input outside the edit region. Raw model error pairs with the uncomposited diffusion output.' if editing else 'Select a generated error map and its corresponding reconstruction.')
 
     def load_anomaly_map(self,index):
         if not 0<=index<len(self.anomaly_map_keys):return
@@ -1430,7 +1465,7 @@ class Viewer(QtWidgets.QMainWindow):
 
     def anomaly_selection_loaded(self,result):
         selected=self.anomaly_map_keys[self.anomaly_map_choice.currentIndex()]
-        title='Inpainting raw model reconstruction' if selected=='raw_error' else 'Effusion inpainting · mean composite' if run_type(self.anomaly_run_metadata)=='effusion_inpainting' and selected!='ae_error' else 'Matching reconstruction'
+        title='Inpainting raw model reconstruction' if selected=='raw_error' else ('Combined diffusion mean reconstruction' if self.anomaly_run_metadata.get('composition_version')==2 else 'Effusion inpainting · mean composite') if run_type(self.anomaly_run_metadata)=='effusion_inpainting' and selected!='ae_error' else 'Matching reconstruction'
         metadata=dict(self.anomaly_run_metadata)
         if selected=='raw_error':metadata['display_output']='raw_model'
         self.set_reconstruction(result['reconstruction'],title,result['reconstruction_metadata'],

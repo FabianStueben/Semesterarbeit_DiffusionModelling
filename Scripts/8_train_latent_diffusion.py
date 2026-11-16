@@ -6,7 +6,11 @@ Smoke: python -u Scripts/8_train_latent_diffusion.py --epochs 1 --sample-steps 1
 Train: python -u Scripts/8_train_latent_diffusion.py
 Resume: python -u Scripts/8_train_latent_diffusion.py --resume
 
-Reads Healthy_Latents/latent_manifest.json and latent_scaling.json. Raw latent
+Reads data/diffusion_inputs/combined_ldm_v1/latents (or the export root if the
+metadata is stored there). Requires latent_manifest.json and latent_scaling.json.
+Use --check-inputs before training to verify paths, hashes and array contents.
+Prepared CTs/masks and original raw CTs are not read by this training script.
+Raw latent
 means are scaled ONCE on loading. Original train/validation/test groups stay
 separate; test latents never enter training/validation. Noise prediction MSE
 is this stage's objective, not CT MAE. AE stays frozen; used only for previews.
@@ -70,7 +74,10 @@ SEED = 42
 USE_AMP = True                      # Mixed precision saves GPU memory.
 
 # Use a NEW folder for a new architecture/experiment. Existing runs are protected.
-RUN = PROJECT / 'data/diffusion_training/healthy_ldm_augmented_ema'
+EXPORT_DIR = PROJECT / 'data/diffusion_inputs/combined_ldm_v1'
+LATENT_DIR = EXPORT_DIR             # Accepts this root or its latents subfolder.
+AUTOENCODER = None                 # Set a Path here only if the frozen AE moved.
+RUN = PROJECT / 'data/diffusion_training/combined_ldm_v1'
 # ================= END USER SETTINGS =================
 
 TIMESTEPS = (50, 250, 500, 750)
@@ -219,6 +226,51 @@ def atomic_save(payload, path):
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def resolve_latent_dir(root):
+    """Accept an export root or its latents folder; never substitute another run."""
+    root = root.expanduser().resolve()
+    for candidate in (root, root / 'latents'):
+        if (candidate / 'latent_manifest.json').is_file():
+            return candidate
+    if (root / 'conditioned_manifest.json').is_file() or (root / 'latents/conditioned_manifest.json').is_file():
+        raise ValueError(f'{root}: this is a mask-conditioned export. Script 8 needs the original '
+                         'UNCONDITIONED combined_ldm_v1 export with latent_manifest.json and .npy arrays.')
+    raise FileNotFoundError(f'No latent_manifest.json in {root} or {root / "latents"}. '
+                            'Set LATENT_DIR or pass --latent-dir to the original unconditioned export.')
+
+
+def resolve_autoencoder(root, manifest, explicit=None):
+    """Find only a checkpoint with the exact SHA256 used for latent encoding."""
+    expected = manifest['checkpoint_sha256']
+    if explicit is not None:
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            raise FileNotFoundError(f'Frozen AE missing: {path}. Update AUTOENCODER or --autoencoder.')
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise ValueError('Selected frozen AE differs from the checkpoint that encoded these latents. '
+                             'Use the original matching checkpoint, not a newly trained AE.')
+        return path
+    candidates = []
+    if manifest.get('checkpoint'):
+        recorded = Path(manifest['checkpoint']).expanduser()
+        candidates.append(recorded if recorded.is_absolute() else root / recorded)
+    if manifest.get('checkpoint_relative'):
+        candidates.append(root / manifest['checkpoint_relative'])
+    for base in (root, root.parent):
+        for folder in ('frozen_autoencoder_run', 'frozen_autoencoder'):
+            candidates.append(base / folder / 'best.pt')
+    checked = set()
+    for candidate in candidates:
+        path = candidate.resolve()
+        if path in checked:continue
+        checked.add(path)
+        if path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == expected:
+            return path
+    raise FileNotFoundError('No frozen AE with the original encoding SHA256 was found. '
+                            'Update AUTOENCODER or pass --autoencoder /full/path/to/best.pt. '
+                            'Looked in: ' + ', '.join(str(p) for p in sorted(checked)))
 
 
 def read_export(root):
@@ -466,9 +518,9 @@ def generate_preview(model, ae, scale, shape, manifest, scheduler_config, epoch,
 
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--latent-dir', type=Path, default=PROJECT / 'Healthy_Latents')
+    parser.add_argument('--latent-dir', type=Path, default=LATENT_DIR)
     parser.add_argument('--output-dir', type=Path, default=RUN)
-    parser.add_argument('--autoencoder', type=Path, help='Default: checkpoint recorded in latent manifest.')
+    parser.add_argument('--autoencoder', type=Path, default=AUTOENCODER, help='Relocated frozen AE; must match the export checksum.')
     parser.add_argument('--channels', type=int, nargs=3, default=MODEL_CHANNELS, help='Channel counts at the three UNet levels.')
     parser.add_argument('--res-blocks', type=int, default=RESIDUAL_BLOCKS)
     parser.add_argument('--norm-groups', type=int, default=NORM_GROUPS)
@@ -491,7 +543,8 @@ def arguments(argv=None):
     parser.add_argument('--seed', type=int, default=SEED)
     parser.add_argument('--resume', action='store_true')
     parser.add_argument('--fp32', action='store_true', default=not USE_AMP)
-    parser.add_argument('--check-latents', action='store_true')
+    parser.add_argument('--check-latents', '--check-inputs', dest='check_latents', action='store_true',
+                        help='Check export, all original/augmented arrays and preview AE; no training or outputs.')
     parser.add_argument('--demo-mascot', action='store_true')
     args = parser.parse_args(argv)
     if (not math.isfinite(args.ema_decay) or not 0 <= args.ema_decay < 1
@@ -539,7 +592,11 @@ def main(argv=None):
     import numpy as np
     import torch
     import torch.nn.functional as F
+    args.latent_dir = resolve_latent_dir(args.latent_dir)
+    print(f'Latent folder: {args.latent_dir}\nOutput folder: {args.output_dir}', flush=True)
     manifest, scaling, scale, shape, signature = read_export(args.latent_dir)
+    ae_path = resolve_autoencoder(args.latent_dir, manifest, args.autoencoder) if args.sample_every else None
+    if ae_path is not None:print(f'Frozen autoencoder: {ae_path} (encoding SHA256 verified)', flush=True)
     original_train_count = len(manifest['splits']['train'])
     augmentation_signature = None
     if args.use_augmentation:
@@ -592,9 +649,6 @@ def main(argv=None):
     scaler = torch.amp.GradScaler('cuda', enabled=not args.fp32)
     ae = None
     if args.sample_every:
-        ae_path = (args.autoencoder or Path(manifest['checkpoint'])).expanduser().resolve()
-        if hashlib.sha256(ae_path.read_bytes()).hexdigest() != manifest['checkpoint_sha256']:
-            raise ValueError('Decoder checkpoint does not match the autoencoder used to export these latents.')
         saved_ae = torch.load(ae_path, map_location='cpu', weights_only=False)
         ae = AutoencoderKL(**saved_ae['model_config'])
         ae.load_state_dict(saved_ae['model_state_dict'], strict=True)
@@ -619,7 +673,7 @@ def main(argv=None):
     args.output_dir.mkdir(parents=True, exist_ok=True)
     atomic_json(dict(**core, epochs=args.epochs, sample_every=args.sample_every,
                      sample_steps=args.sample_steps, max_hours=args.max_hours, patience=args.patience,
-                     latent_dir=str(args.latent_dir), frozen_autoencoder=manifest['checkpoint'],
+                     latent_dir=str(args.latent_dir), frozen_autoencoder=str(ae_path) if ae_path else manifest['checkpoint'],
                      original_training_scans=original_train_count,
                      augmented_training_scans=len(manifest['splits']['train'])-original_train_count,
                      denoising_diagnostics=args.diagnostics,
@@ -646,7 +700,7 @@ def main(argv=None):
                          weights_for_inference='EMA', lr_scheduler_state_dict=lr_scheduler.state_dict(),
                          optimizer_state_dict=optimizer.state_dict(),
                          amp_scaler_state_dict=scaler.state_dict(), training_state=state, core_config=core,
-                         autoencoder_checkpoint=manifest['checkpoint'], autoencoder_sha256=manifest['checkpoint_sha256'],
+                         autoencoder_checkpoint=str(ae_path) if ae_path else manifest['checkpoint'], autoencoder_sha256=manifest['checkpoint_sha256'],
                          scale_factor=scale, latent_shape=shape, model_config=model_config, scheduler_config=scheduler_config,
                          splits=manifest['splits'], elapsed_seconds=prior_seconds+time.perf_counter()-started,
                          shuffle_rng_state=shuffle_rng.getstate(), torch_rng_state=torch.get_rng_state(),

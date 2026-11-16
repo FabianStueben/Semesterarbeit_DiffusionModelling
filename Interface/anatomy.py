@@ -4,6 +4,7 @@ import numpy as np
 from PySide6 import QtCore, QtGui, QtWidgets
 from anatomy_data import HEART_PARTS, PARTS, read_binary, align_binary, mask_path, mask_cases
 from ui_theme import label, percentage
+from display_updates import affects, slice_array, OverlayCache
 
 
 class AnatomyState(QtCore.QObject):
@@ -19,6 +20,11 @@ class AnatomyState(QtCore.QObject):
         self.show_effusion2d = self.show_effusion3d = True
         self.opacity_effusion2d, self.opacity_effusion3d = .45, .75
         self.spacing = (1., 1., 1.)
+        self._slice_cache=OverlayCache()
+        self.changed.connect(self._invalidate_slices)
+
+    def _invalidate_slices(self,reason):
+        if reason=='data':self._slice_cache.clear()
 
     def reset(self, spacing=(1., 1., 1.)):
         self.arrays, self.visible, self.spacing = {}, {}, spacing
@@ -38,6 +44,7 @@ class AnatomyState(QtCore.QObject):
         self.changed.emit('data')
 
     def set_visible(self, key, visible):
+        if self.visible.get(key,True)==bool(visible):return
         self.visible[key] = bool(visible)
         self.changed.emit('style')
 
@@ -49,14 +56,18 @@ class AnatomyState(QtCore.QObject):
         return getattr(self,('opacity_effusion' if key=='pericardial_effusion' else 'opacity')+mode)
 
     def rgba(self, plane, index):
-        shape = np.take(next(iter(self.arrays.values())), index, axis=plane).shape
-        rgba = np.zeros((*shape, 4), np.float32)
-        for key, array in self.arrays.items():
+        style=tuple((key,self.layer_visible(key,'2d'),self.layer_opacity(key,'2d')) for key in self.arrays)
+        cache_key=(plane,index,style)
+        cached=self._slice_cache.get(cache_key)
+        if cached is not None:return cached
+        shape=slice_array(next(iter(self.arrays.values())),plane,index).shape
+        rgba=np.zeros((*shape,4),np.float32)
+        for key,array in self.arrays.items():
             if self.layer_visible(key,'2d'):
-                selection = np.take(array, index, axis=plane) > 0
-                rgba[selection, :3] = QtGui.QColor(PARTS[key][1]).getRgbF()[:3]
-                rgba[selection, 3] = self.layer_opacity(key,'2d')
-        return rgba
+                selection=slice_array(array,plane,index)>0
+                rgba[selection,:3]=QtGui.QColor(PARTS[key][1]).getRgbF()[:3]
+                rgba[selection,3]=self.layer_opacity(key,'2d')
+        return self._slice_cache.put(cache_key,rgba)
 
 
 class AnatomyControls(QtWidgets.QWidget):
@@ -104,18 +115,19 @@ class AnatomyControls(QtWidgets.QWidget):
 
     def change_show(self, value):
         setattr(self.state, 'show' + self.mode, value)
-        self.state.changed.emit('style')
+        self.state.changed.emit('style:'+self.mode)
 
     def change_opacity(self, value):
         setattr(self.state, 'opacity' + self.mode, value / 100)
-        self.state.changed.emit('style')
+        self.state.changed.emit('style:'+self.mode)
 
     def show_all(self, value):
         for key in HEART_PARTS:
             if key in self.state.arrays:self.state.visible[key]=bool(value)
         self.state.changed.emit('style')
 
-    def sync(self, *_):
+    def sync(self, reason=None):
+        if not affects(reason,self.mode):return
         state = self.state
         for key, (widget, check) in self.rows.items():
             widget.setVisible(key in state.arrays)
@@ -152,8 +164,9 @@ class EffusionControls(QtWidgets.QWidget):
         self.remove_button.clicked.connect(self.remove_requested);layout.addWidget(self.remove_button)
         state.changed.connect(self.sync);self.sync()
     def change_opacity(self,value):
-        setattr(self.state,'opacity_effusion'+self.mode,value/100);self.state.changed.emit('style')
-    def sync(self,*_):
+        setattr(self.state,'opacity_effusion'+self.mode,value/100);self.state.changed.emit('style:'+self.mode)
+    def sync(self,reason=None):
+        if not affects(reason,self.mode):return
         key='pericardial_effusion';count=self.state.counts.get(key)
         self.opacity.setEnabled(count is not None);self.remove_button.setEnabled(count is not None)
         if count is None:text='Prepare with effusion selected, or import its prepared binary mask.'

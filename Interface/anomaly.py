@@ -132,10 +132,9 @@ class AnomalyDialog(QtWidgets.QDialog):
         elif not editing and self._inpainting:
             self.model_choice.setCurrentIndex(max(0,self.model_choice.findData(self._standard_model)))
         self._inpainting=editing
-        self.model_choice.setEnabled(not editing);self.noise_level.setEnabled(not editing)
-        self.noise_level.setValue(999 if editing else self._standard_level)
+        self.model_choice.setEnabled(not editing);self.noise_level.setEnabled(True)
         self.inpainting_section.setVisible(editing)
-        self.run_hint.setText('Uses the same newest effusion-model checkpoint and frozen AE. The effusion channel is zeroed; the supplied mask guides editing. Full t999→0 DDIM (1000 levels). Outside the edit is copied from the input.' if editing else 'Partial-noising reconstruction using the selected frozen model and its required masks.')
+        self.run_hint.setText('Reconstructs the full CT at the selected noise timestep, then inpaints effusion at t999→0 using the same newest checkpoint and frozen AE. Blends the replacement into the full reconstruction; errors are measured against the original CT. An empty effusion mask runs full reconstruction only.' if editing else 'Partial-noising reconstruction using the selected frozen model and its required masks.')
 
     def setting_key(self,key,model_id=None):
         model_id=model_id or self.current_model or DEFAULT_MODEL
@@ -193,7 +192,6 @@ class AnomalyDialog(QtWidgets.QDialog):
                 for key,value in values.items():self.settings.setValue(self.setting_key(key,model_id),value)
             for key in ('python','noise_level','seeds'):
                 value=self.options[key]
-                if key=='noise_level' and self._inpainting:value=self._standard_level
                 self.settings.setValue(self.setting_key(key),' '.join(map(str,value)) if key=='seeds' else value)
             self.settings.setValue('anomaly/selected_model',self.current_model)
             self.settings.setValue('anomaly/run_type',self.options['run_type'])
@@ -254,7 +252,7 @@ class AnomalyWorker(QtCore.QThread):
             options=validate_options(self.options)
             validate_case(options['model_id'],self.image,self.mask,self.heart_masks)
             if self.cancel_event.is_set():raise Cancelled('Cancelled before anomaly inference.')
-            method='_inpaint' if options['run_type']=='effusion_inpainting' else ''
+            method='_combined_inpaint' if options['run_type']=='effusion_inpainting' else ''
             self.run_dir=Path(options['output_root'])/(f'{options["model_id"]}{method}_t{int(options["noise_level"]):04d}_'+datetime.now().strftime('%Y%m%d_%H%M%S')+'_'+uuid4().hex[:8])
             self.run_dir.mkdir(parents=True,exist_ok=False);self.created.emit(str(self.run_dir))
             inputs=self.run_dir/'inputs';inputs.mkdir()

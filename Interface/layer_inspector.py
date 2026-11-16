@@ -2,6 +2,7 @@
 import re
 from PySide6 import QtCore,QtGui,QtWidgets
 import numpy as np
+from display_updates import affects, stops_key
 from palettes import paint_gradient
 from anatomy import EffusionControls
 from anatomy_data import HEART_PARTS
@@ -53,9 +54,13 @@ class LayerRow(QtWidgets.QFrame):
     def sync(self,selected,visible,enabled):
         if self.property('selected')!=selected:
             self.setProperty('selected',selected);self.style().unpolish(self);self.style().polish(self)
-        old=self.eye.blockSignals(True);self.eye.setChecked(bool(visible));self.eye.blockSignals(old)
-        self.eye.setEnabled(bool(enabled));self.eye.setIcon(icon('eye' if visible else 'eye_off','#3268DF' if visible and enabled else '#91A1B7',20))
-        self.eye.setToolTip(('Hide ' if visible else 'Show ')+self.button.text())
+        style=(bool(visible),bool(enabled))
+        if style!=getattr(self,'_eye_style',None):
+            self._eye_style=style
+            old=self.eye.blockSignals(True);self.eye.setChecked(bool(visible));self.eye.blockSignals(old)
+            self.eye.setEnabled(bool(enabled));self.eye.setIcon(icon('eye' if visible else 'eye_off','#3268DF' if visible and enabled else '#91A1B7',20))
+            self.eye.setToolTip(('Hide ' if visible else 'Show ')+self.button.text())
+
 
 
 class LayerInspector(QtCore.QObject):
@@ -216,18 +221,20 @@ class LayerInspector(QtCore.QObject):
         elif key=='error':v.error_state.update('visible'+mode,checked)
         elif key=='effusion':
             state=v.anatomy_state
+            migrated=checked and not state.visible.get('pericardial_effusion',True)
             if checked and not state.visible.get('pericardial_effusion',True):
                 # Older scenes used a shared part-selection flag. Preserve the
                 # other view's hidden appearance when enabling this view only.
                 state.show_effusion2d=state.show_effusion3d=False
             if checked:state.visible['pericardial_effusion']=True
             setattr(state,'show_effusion'+mode,bool(checked))
-            state.changed.emit('style')
+            state.changed.emit('style' if migrated else 'style:'+mode)
         elif key=='anatomy':
-            setattr(v.anatomy_state,'show'+mode,checked);v.anatomy_state.changed.emit('style')
+            setattr(v.anatomy_state,'show'+mode,checked);v.anatomy_state.changed.emit('style:'+mode)
         self.sync()
 
-    def sync(self,*_):
+    def sync(self,reason=None):
+        if not affects(reason,'3d' if self.tab==1 else '2d'):return
         v=self.v;mode='3d' if self.tab==1 else '2d';busy=bool(getattr(v,'ui_busy',False))
         visible=dict(ct=(v.volume_view.show_ct if mode=='3d' else v.show_ct_2d).isChecked(),
                      mask=(v.volume_view.show_surface if mode=='3d' else v.show_mask).isChecked(),
@@ -258,15 +265,20 @@ class LayerInspector(QtCore.QObject):
             image=QtGui.QImage(grey.data,grey.shape[1],grey.shape[0],grey.strides[0],QtGui.QImage.Format.Format_Grayscale8).copy()
             self.rows['ct'].swatch.setPixmap(QtGui.QPixmap.fromImage(image).scaled(34,24,QtCore.Qt.AspectRatioMode.KeepAspectRatio))
             self.ct_cache=v.array
-        pix=QtGui.QPixmap(34,24);pix.fill(QtCore.Qt.GlobalColor.transparent);p=QtGui.QPainter(pix)
-        paint_gradient(p,QtCore.QRectF(1,3,32,18),v.error_state.cmap,v.error_state.custom_stops,v.error_state.reverse);p.end()
-        self.rows['error'].swatch.setPixmap(pix)
-        pix=QtGui.QPixmap(34,24);pix.fill(QtCore.Qt.GlobalColor.transparent);p=QtGui.QPainter(pix)
-        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing);p.setPen(QtCore.Qt.PenStyle.NoPen)
-        for i,color in enumerate(('#6599ED','#E76573','#77BD76')):p.setBrush(QtGui.QColor(color));p.drawEllipse(1+i*11,8,9,9)
-        p.end();self.rows['anatomy'].swatch.setPixmap(pix)
-        self.rows['effusion'].swatch.setPixmap(icon('effusion','#E4D154',24).pixmap(24,24))
-        self.rows['mask'].swatch.setPixmap(icon('pericardium',size=24).pixmap(24,24))
+        key=(v.error_state.cmap,stops_key(v.error_state.custom_stops),v.error_state.reverse)
+        if key!=getattr(self,'_error_swatch_key',None):
+            self._error_swatch_key=key
+            pix=QtGui.QPixmap(34,24);pix.fill(QtCore.Qt.GlobalColor.transparent);p=QtGui.QPainter(pix)
+            paint_gradient(p,QtCore.QRectF(1,3,32,18),*key);p.end()
+            self.rows['error'].swatch.setPixmap(pix)
+        if not getattr(self,'_static_swatches_ready',False):
+            self._static_swatches_ready=True
+            pix=QtGui.QPixmap(34,24);pix.fill(QtCore.Qt.GlobalColor.transparent);p=QtGui.QPainter(pix)
+            p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing);p.setPen(QtCore.Qt.PenStyle.NoPen)
+            for i,color in enumerate(('#6599ED','#E76573','#77BD76')):p.setBrush(QtGui.QColor(color));p.drawEllipse(1+i*11,8,9,9)
+            p.end();self.rows['anatomy'].swatch.setPixmap(pix)
+            self.rows['effusion'].swatch.setPixmap(icon('effusion','#E4D154',24).pixmap(24,24))
+            self.rows['mask'].swatch.setPixmap(icon('pericardium',size=24).pixmap(24,24))
 
     def snapshot(self):
         positions=dict(self.positions)

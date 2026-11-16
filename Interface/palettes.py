@@ -1,5 +1,7 @@
 """Shared heatmap palettes, portable gradient settings, and compact Qt editors."""
 import copy
+from functools import lru_cache
+from display_updates import stops_key
 import json
 import math
 import re
@@ -35,10 +37,15 @@ def validate_palette(settings):
                               low_alpha=float(alpha),custom_stops=stops))
 
 
+@lru_cache(maxsize=32)
+def _colormap(name):
+    return colormaps[CMAPS[name]]
+
+
 def sample_palette(name,t,stops=None,reverse=False):
     values=np.clip(np.asarray(t,dtype=float),0,1)
     if reverse:values=1-values
-    if CMAPS[name] is not None:return np.asarray(colormaps[CMAPS[name]](values))
+    if CMAPS[name] is not None:return np.asarray(_colormap(name)(values))
     points=CYAN_STOPS if name=='Cyan' else (stops or DEFAULT_STOPS)
     positions=[p[0] for p in points]
     rgb=np.asarray([[int(p[1][i:i+2],16)/255 for i in (1,3,5)] for p in points])
@@ -47,12 +54,33 @@ def sample_palette(name,t,stops=None,reverse=False):
     return result
 
 
-def paint_gradient(painter,rect,name,stops=None,reverse=False):
+@lru_cache(maxsize=64)
+def _gradient_colors(name,stops,reverse,gamma,brightness):
+    colors=sample_palette(name,np.asarray([(i/64)**gamma for i in range(65)]),stops,reverse)[:,:3]
+    if brightness!=1.:
+        colors=1.-np.power(1.-np.clip(colors,0.,1.),brightness)
+    return tuple(tuple(map(float,row)) for row in colors)
+
+
+def paint_gradient(painter,rect,name,stops=None,reverse=False,gamma=1.,brightness=1.):
     gradient=QtGui.QLinearGradient(rect.left(),0,rect.right(),0)
-    for i in range(65):
-        c=sample_palette(name,i/64,stops,reverse)
-        gradient.setColorAt(i/64,QtGui.QColor.fromRgbF(*map(float,c)))
+    colors=_gradient_colors(name,stops_key(stops or DEFAULT_STOPS),reverse,gamma,brightness)
+    for i,color in enumerate(colors):
+        gradient.setColorAt(i/64,QtGui.QColor.fromRgbF(*color))
     painter.fillRect(rect,gradient)
+
+
+@lru_cache(maxsize=64)
+def _gradient_pixmap(width,height,name,stops,reverse,gamma,brightness):
+    pixmap=QtGui.QPixmap(width,height)
+    painter=QtGui.QPainter(pixmap)
+    try:paint_gradient(painter,QtCore.QRectF(0,0,width,height),name,stops,reverse,gamma,brightness)
+    finally:painter.end()
+    return pixmap
+
+
+def gradient_pixmap(width,height,name,stops=None,reverse=False,gamma=1.,brightness=1.):
+    return _gradient_pixmap(width,height,name,stops_key(stops or DEFAULT_STOPS),reverse,gamma,brightness)
 
 
 class ReadableSpinBox(CompactSpinBox):
@@ -93,6 +121,10 @@ class PaletteButton(QtWidgets.QAbstractButton):
         self.setCheckable(True);self.setAccessibleName(name+' palette');self.setToolTip(name)
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus);self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.setMinimumWidth(45);self.setFixedHeight(53)
+    def set_palette(self,stops,reverse):
+        key=(stops_key(stops),bool(reverse))
+        if key!=getattr(self,'_palette_key',None):
+            self._palette_key=key;self.stops=stops;self.reverse=reverse;self.update()
     def sizeHint(self):return QtCore.QSize(64,53)
     def paintEvent(self,event):
         p=QtGui.QPainter(self);p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
@@ -150,6 +182,7 @@ class GradientEditor(QtWidgets.QWidget):
         remove=QtWidgets.QPushButton('Remove stop');remove.clicked.connect(self.remove_stop);tools.addWidget(remove)
         self.bar.changed.connect(self.changed);self.bar.selected.connect(self.sync_selection);self.sync_selection()
     def set_stops(self,stops):
+        if self.bar.stops==stops:return
         self.bar.stops=copy.deepcopy(stops);self.bar.index=min(self.bar.index,len(stops)-1)
         self.bar.update();self.sync_selection()
     def sync_selection(self,*_):

@@ -6,8 +6,9 @@ from PySide6 import QtCore,QtGui,QtWidgets
 from ui_theme import CompactSpinBox, SafeComboBox, fold, label,field,percentage,SlimSlider,ElidedLabel
 
 from palettes import (CMAPS,DEFAULT_STOPS,sample_palette,validate_palette,PaletteButton,
-                      GradientEditor,ReadableSpinBox,palette_presets,save_palette_preset)
+                      GradientEditor,ReadableSpinBox,palette_presets,save_palette_preset,gradient_pixmap)
 import copy
+from display_updates import affects, slice_array, stops_key, OverlayCache
 
 
 def brighten(rgb,gain=1.):
@@ -74,6 +75,23 @@ class ErrorState(QtCore.QObject):
         self.brightness3d=1.
         self.visible2d=self.visible3d=True
         self.maximum=1.
+        self._slice_cache=OverlayCache()
+        self.changed.connect(self._invalidate_slices)
+    def _invalidate_slices(self,reason):
+        if reason in ('data','roi'):
+            self._slice_cache.clear()
+
+    def slice_style_key(self):
+        return (self.low,self.high,self.gamma,self.opacity2d,self.low_alpha,
+                self.cmap,self.reverse,stops_key(self.custom_stops))
+
+    def slice_rgba(self,plane,index):
+        key=(id(self.display_array),plane,index,self.slice_style_key())
+        cached=self._slice_cache.get(key)
+        if cached is not None:return cached
+        rgba=self.rgba(slice_array(self.display_array,plane,index))
+        return self._slice_cache.put(key,rgba)
+
     def reset(self,ct):
         self.array=self.display_array=None
         self.ct,self.mask=ct,None
@@ -130,7 +148,8 @@ class ErrorState(QtCore.QObject):
         if key=='high':value=max(float(value),self.low+max(1e-8,self.maximum*1e-7))
         if getattr(self,key)==value:return
         setattr(self,key,value)
-        self.changed.emit('style')
+        mode='2d' if key in ('opacity2d','visible2d') else '3d' if key in ('opacity3d','visible3d','brightness3d') else None
+        self.changed.emit('style:'+mode if mode else 'style')
     def rgba(self,values,opacity=None):
         t=np.clip((np.asarray(values)-self.low)/max(self.high-self.low,1e-8),0,1)**self.gamma
         rgba=np.asarray(self.sample_colors(t),dtype=np.float32)
@@ -224,7 +243,7 @@ class ErrorControls(QtWidgets.QWidget):
         row=QtWidgets.QHBoxLayout();advanced.addLayout(row)
         save=QtWidgets.QPushButton('Save preset…');save.clicked.connect(self.save_preset);row.addWidget(save)
         load=QtWidgets.QPushButton('Load preset…');load.clicked.connect(self.load_preset);row.addWidget(load)
-        state.changed.connect(self.sync);self.sync()
+        state.changed.connect(self.state_changed);self.sync()
 
     @staticmethod
     def add_numeric(layout,title,control,slider=None):
@@ -260,6 +279,9 @@ class ErrorControls(QtWidgets.QWidget):
         if not self.syncing:
             self.state.set_roi(value);self.sync()
 
+    def state_changed(self,reason):
+        if affects(reason,self.dimension):self.sync()
+
     def sync(self,*_):
         self.syncing=True;state=self.state;self.setEnabled(state.array is not None)
         self.name.setText(state.name)
@@ -271,7 +293,8 @@ class ErrorControls(QtWidgets.QWidget):
         self.more_palettes.setText(state.cmap if state.cmap not in self.palette_buttons else 'More')
         self.palette_label.setText('Palette · reversed' if state.reverse else 'Palette')
         for name,button in self.palette_buttons.items():
-            button.setChecked(name==state.cmap);button.stops=state.custom_stops;button.reverse=state.reverse;button.update()
+            button.setChecked(name==state.cmap)
+            button.set_palette(state.custom_stops,state.reverse)
         self.threshold.setValue(state.low);self.upper.setValue(state.high)
         self.threshold.setToolTip(f'{state.low:.12g}');self.upper.setToolTip(f'{state.high:.12g}')
         step=max(state.high/100,1e-6);self.threshold.setSingleStep(step);self.upper.setSingleStep(step)
@@ -290,11 +313,7 @@ class ErrorControls(QtWidgets.QWidget):
         if state.metadata.get('coverage',1)<.999:notes.append(f'{state.metadata["coverage"]:.0%} spatial coverage')
         self.note.setText(' · '.join(notes));self.note.setVisible(bool(notes))
         self.name.setToolTip(state.name+'\n'+state.metadata.get('map_label','Reconstruction error')+' · Not HU. Values above the color maximum saturate.')
-        pixmap=QtGui.QPixmap(256,10);painter=QtGui.QPainter(pixmap);gradient=QtGui.QLinearGradient(0,0,256,0)
-        for i in range(65):
-            t=i/64;c=state.sample_colors(t**state.gamma)
-            rgb=brighten(c[:3],state.brightness3d) if self.dimension=='3d' else c[:3]
-            gradient.setColorAt(t,QtGui.QColor.fromRgbF(*map(float,rgb)))
-        painter.fillRect(pixmap.rect(),gradient);painter.end()
-        self.legend.setPixmap(pixmap);self.legend.setScaledContents(True)
+        self.legend.setPixmap(gradient_pixmap(256,10,state.cmap,state.custom_stops,state.reverse,
+                                             state.gamma,state.brightness3d if self.dimension=='3d' else 1.))
+        self.legend.setScaledContents(True)
         self.syncing=False

@@ -117,6 +117,27 @@ def load_models(args):
                 amp=info['amp'],encode_amp=bool(manifest.get('configuration',{}).get('amp',manifest.get('amp',info['amp']))),info=info)
 
 
+def reconstruct_latent(context,z,condition_tensor,noise_level,actual_seed,step_callback=None):
+    """Standard partial-noising DDIM chain, shared with combined inpainting."""
+    torch=context['torch'];device=context['device']
+    sampler=context['scheduler'](**context['info']['scheduler_config'])
+    sampler.set_timesteps(num_inference_steps=1000)
+    chain=[int(t) for t in sampler.timesteps if int(t)<=noise_level]
+    if chain!=list(range(noise_level,-1,-1)):
+        raise ValueError('Expected exact consecutive DDIM steps from selected noise level to zero.')
+    generator=torch.Generator(device=device).manual_seed(actual_seed)
+    noise=torch.randn(z.shape,device=device,generator=generator)
+    t=torch.full((1,),noise_level,device=device,dtype=torch.long)
+    current=sampler.add_noise(original_samples=z,noise=noise,timesteps=t)
+    for index,step in enumerate(chain,1):
+        t=torch.full((1,),step,device=device,dtype=torch.long)
+        with torch.amp.autocast(device_type=device,enabled=context['amp']):
+            prediction=context['model'](torch.cat((current,condition_tensor),dim=1) if condition_tensor.shape[1] else current,timesteps=t)
+        current,_=sampler.step(prediction.float(),step,current.float(),eta=0.)
+        if step_callback is not None:step_callback(index,step)
+    return current
+
+
 def run_case(args,context,progress=event):
     """Numerical inference uses the same full reverse chain as script 10."""
     import numpy as np
@@ -176,31 +197,19 @@ def run_case(args,context,progress=event):
             mean,m2,mean_error=(np.zeros_like(x) for _ in range(3))
             total=(args.noise_level+1)*len(args.seeds)
             for n,seed in enumerate(args.seeds,1):
-                sampler=context['scheduler'](**context['info']['scheduler_config'])
-                sampler.set_timesteps(num_inference_steps=1000)
-                chain=[int(t) for t in sampler.timesteps if int(t)<=args.noise_level]
-                if chain!=list(range(args.noise_level,-1,-1)):
-                    raise ValueError('Expected exact consecutive DDIM steps from selected noise level to zero.')
                 patient_seed=int(hashlib.sha256(args.patient.encode()).hexdigest()[:8],16)
-                generator=torch.Generator(device=device).manual_seed((patient_seed+seed)%2**32)
-                noise=torch.randn(z.shape,device=device,generator=generator)
-                t=torch.full((1,),args.noise_level,device=device,dtype=torch.long)
-                current=sampler.add_noise(original_samples=z,noise=noise,timesteps=t)
-                for index,step in enumerate(chain,1):
-                    t=torch.full((1,),step,device=device,dtype=torch.long)
-                    with torch.amp.autocast(device_type=device,enabled=use_amp):
-                        prediction=model(torch.cat((current,condition_tensor),dim=1) if condition.shape[0] else current,timesteps=t)
-                    current,_=sampler.step(prediction.float(),step,current.float(),eta=0.)
-                    done=(n-1)*len(chain)+index
-                    if index==1 or index%5==0 or index==len(chain):
-                        progress(f'Diffusion seed {n}/{len(args.seeds)} · timestep {step}',done,total,
+                def step_done(index,step):
+                    if index==1 or index%5==0 or index==args.noise_level+1:
+                        progress(f'Diffusion seed {n}/{len(args.seeds)} · timestep {step}',
+                                 (n-1)*(args.noise_level+1)+index,total,
                                  phase='denoising',seed_index=n,seed=seed,timestep=step)
-                progress(f'Decoding reconstruction seed {n}/{len(args.seeds)}',n*len(chain),total,
+                current=reconstruct_latent(context,z,condition_tensor,args.noise_level,(patient_seed+seed)%2**32,step_done)
+                progress(f'Decoding reconstruction seed {n}/{len(args.seeds)}',n*(args.noise_level+1),total,
                          phase='decoding',seed_index=n,seed=seed,timestep=0)
                 decoded=decode(current);error=np.abs(decoded-x)
                 delta=decoded-mean;mean+=delta/n;m2+=delta*(decoded-mean);mean_error+=(error-mean_error)/n
-                del current,prediction,noise
-                progress(f'Reconstruction seed {n}/{len(args.seeds)} complete',n*len(chain),total,
+                del current
+                progress(f'Reconstruction seed {n}/{len(args.seeds)} complete',n*(args.noise_level+1),total,
                          phase='seed_complete',seed_index=n,seed=seed,timestep=0)
             progress('Saving reconstruction and error maps',total,total,phase='saving')
             write(mean,paths['reconstruction']);write(mean_error,paths['error'])

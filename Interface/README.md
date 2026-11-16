@@ -687,85 +687,98 @@ volume while retaining the explicit full-map option. Native OpenGL window embedd
 is excluded from headless QA.
 
 
-## Effusion inpainting as a separate run type
+## Full reconstruction + effusion inpainting
 
-Run anomaly detection → New run… → **Run type: Effusion inpainting** uses the
-same newest `combined_mask_effusion_2014_2019_v1/best.pt`, frozen autoencoder and
-matching conditioned export/scaling as the normal Heart + effusion masks choice.
-Paths are shared between these two methods, not copied to a separate model preset.
-The model selector locks to Heart + effusion masks in this mode. Both models stay
-frozen; no training or checkpoint changes occur. Standard reconstruction and the
-v1/v2 choices remain available by switching Run type back.
+The effusion run type now runs two passes per seed using the same newest
+`combined_mask_effusion_2014_2019_v1/best.pt` and matching frozen AE/export:
 
-The adapter uses the supplied `10b_inpaint_pericardial_effusion.py`: its read_case
-routine is unchanged and the masked DDIM loop has only an optional progress
-callback added. The original uploaded script is unchanged. The GUI adapter writes
-case-local files directly rather than using the batch folder-discovery routine.
-Checkpoint loading uses the viewer's existing checksum/export/architecture checks
-and respects the frozen AE selected for the newest experiment.
+1. Reconstruct the entire original prepared CT using the standard partial-noising
+   DDIM anomaly method. The selected noise timestep (1–999) controls this pass.
+   All eight supplied conditioning masks and training occupancy pooling are used.
+2. Generate replacement tissue with the existing 10b effusion algorithm: erase
+   the original edit region before encoding context; zero the effusion condition;
+   run masked DDIM from t999 to zero. Heart occupancy, edit margin, latent halo,
+   blending width and optional resample rounds keep their previous definitions.
+3. Insert the generated tissue into the full reconstruction. The usable effusion
+   has full replacement weight. Only the added edit margin is feathered; its
+   other input is the full reconstruction, never the original CT. Every voxel
+   outside the edit is copied exactly from that seed's full reconstruction.
+4. Compare each combined reconstruction against the original prepared CT.
+   As in standard runs, save mean absolute per-seed residuals, the mean combined
+   reconstruction, and population seed standard deviation. With one seed this
+   is exactly abs(combined - original). With multiple seeds the residual average
+   differs from abs(mean combined - original), which could cancel differences.
 
-The procedure matches the script:
+An empty effusion mask skips only the replacement pass: full reconstruction and
+its error maps still run. This mode requires the seven heart masks and effusion
+mask, and locks the model selection to Heart + effusion masks. The full-pass
+noise timestep remains editable. Total progress counts actual calls across both
+passes: `(t + 1 + 999 * resample_rounds + 1) * number_of_seeds` for nonempty edits.
+Runtime increases by the added full reconstruction pass; models load only once.
+Both passes run sequentially rather than duplicating GPU models.
 
-1. Intersect the effusion with pericardium + the existing 3-mm support buffer.
-2. Expand its edit region by 3 mm. Erase it with the median of unedited cardiac
-   intensities before encoding the context; this constant is not the final output.
-3. Pool the seven heart masks with the script's float32 occupancy calculation.
-   The eighth (effusion) condition channel is zero everywhere. The supplied effusion
-   mask guides editing rather than being preserved as clean conditioning.
-4. Pool the edit mask to latent resolution and add one latent-voxel halo (4 mm).
-5. Initialise the editable latent region from Gaussian noise at t999 and run all
-   1000 consecutive DDIM levels to zero, projecting known noised context outside
-   the latent edit at every level. Noise and patient/seed hashing match 10b.
-6. Decode; blend the generated tissue within the added margin (2 mm by default),
-   while the usable effusion region receives full generated weight. The composite
-   copies every original voxel outside the edit exactly.
+Eight final NIfTI volumes are saved: mean combined reconstruction, full and
+pericardium diffusion errors, edit-region error, AE reconstruction, AE full and
+pericardium errors, and pericardium seed variability. There are no per-seed or
+intermediate full/inpainted volumes. Results default to **Combined diffusion
+error · pericardium**. Existing files and scene formats remain readable. Reports
+record composition_version=2, separate timesteps, condition hashes, both pass
+call counts, model provenance and the changed surrounding-CT policy. New folders
+use `heart_effusion_combined_inpaint_t<full timestep>_<timestamp>_<id>`.
+Old runs retain their original outputs and are labelled as legacy input-surround
+inpainting, so they are distinguishable from the new combined method.
 
-Inpainting settings exposes edit margin, latent halo, blend width and 1–5 resample
-rounds (default 1). More rounds repeat reverse/forward steps, so progress counts
-actual model calls: `999 × rounds + 1` per seed. Starting timestep is fixed at 999;
-the standard method's selected timestep is remembered separately. Empty effusion
-is valid: it produces unchanged original CT/zero change maps with an explicit
-skipped status and no diffusion sampling, plus the usual autoencoder baseline.
+These remain exploratory reconstruction errors, not disease probabilities.
+Calcifications and other abnormalities outside effusion can contribute to the
+error again; their detection is not guaranteed by this compositing change.
 
-These are segmentation-guided edits, not independent disease detection or proof
-of healthy replacement tissue. Outside-edit preservation is enforced by composition.
-The result description and comparison labels distinguish this from an unconstrained
-raw model reconstruction. Saving history records the method, selected checkpoint
-hash/epoch, masks, settings and known split memberships. Runs use a unique
-`heart_effusion_inpaint_t0999_<timestamp>_<id>` folder in this CT's anomaly folder.
+### Combined-mode validation
 
-### Saved results
+CPU checks verified bitwise standard-sampler parity at t1/t250/t999, actual
+208³ input validation and pooling, synthetic two-seed replacement/feathering,
+retained surrounding residuals, mean/MAE/std aggregation, empty-effusion fallback,
+native output geometry, lean outputs and monotonic two-pass model-call progress.
+Qt checks covered editable reconstruction timestep, model locking, default
+pericardium results, legacy labels and scene compatibility. These are software
+checks using lightweight model adapters, not validation of trained-model quality
+or a CUDA run on the user’s GPU.
 
-Only final viewer volumes and reports are saved, along with the standard native
-CT/mask input snapshots used by all anomaly runs. Individual seed volumes, erased
-context CT, edit/blend intermediates and duplicate input images are not written to
-outputs. Seed metrics remain in run_report.json.
+## Display performance update
 
-The first four generated-map choices remain compatible with standard runs:
-composite change (full/pericardium), autoencoder baseline error and pericardium
-seed variability. **Composite change · pericardium** loads by default. Two extra
-choices are available when generated: edit-region change (paired with the mean
-composite) and raw-model pericardium error (paired with the mean raw reconstruction).
-The raw map is the absolute residual of the mean raw output, as in the uploaded
-script; the composite map averages per-seed absolute changes. Their definitions
-are recorded in the report. The AE baseline uses its own reconstruction.
+Display-only changes separate 2D/3D appearance notifications, combine rapid
+slider updates into a single queued render, and defer hidden-view drawing until
+the view is shown. Small LRU caches retain at most six slice overlays / 16 MiB
+per shared overlay state. Palette tables, gradient previews and SVG icons are
+cached; data/ROI changes and relevant style changes invalidate their results.
+Legacy scene style notifications remain supported. Scene save/restore flushes
+pending 3D properties without painting hidden OpenGL windows.
 
-Nonempty runs save ten final NIfTI volumes: mean composite, mean raw output,
-AE baseline, composite full/pericardium/edit-region change maps, raw-model
-pericardium error, AE full/pericardium errors and pericardium seed variability.
-Empty runs omit the raw-model view, because no diffusion samples were generated.
-Scenes embed the final maps/reconstructions and retain their selected result.
-Older standard runs/scenes keep their four choices and load without models/CUDA.
+Validation: overlay and palette equality, VTK transfer-function equivalence,
+cache bounds/invalidation, latest-value slider bursts, hidden-tab refresh, full
+scene round-trip, and Qt startup smoke checks. A synthetic 208-cubed CPU callback
+benchmark (seven masks, no GPU rendering) measured median opacity-update work
+of 123.4 ms before versus 1.63 ms after, including deferred property application.
+This is not a measured FPS improvement on the user's GPU. Initial 3D geometry
+building and the existing waiting animation are unchanged in this update.
 
-### Validation
 
-Verified read_case AST equality to the attachment and bitwise DDIM parity with
-10b over all 1000 levels at one and two resample rounds. Synthetic CPU inference
-uses the real MONAI scheduler, a lightweight AE/noise-prediction adapter and actual
-208³/52³ grids to check zeroed effusion conditioning, erased context, exact
-outside-edit preservation, seed averaging, output geometry and empty-mask skip.
-The lean final outputs match the full-save adaptation numerically. Also checked
-method/model path sharing and persistence, fixed-grid controls, mask warnings,
-worker command/input dispatch, early cancellation, method-aware saved history,
-raw/composite/AE pairing, extended scene roundtrip and older standard results.
-The user's trained checkpoint quality and CUDA execution need local verification.
+## 2D and comparison viewport painting
+
+The 2D canvases retain their existing Matplotlib axes, artists and mouse
+coordinates for physical aspect, orientation, limits, navigation and scene
+compatibility. Screen painting now uses cached, source-sized, owned Qt images
+instead of Agg resampling and compositing every layer at viewport resolution.
+This also applies to linked reconstruction-comparison panels. Layer order,
+nearest-neighbour mask display, per-layer alpha and the existing display
+windows are preserved. QImages own their pixel buffers and are refreshed when
+the slice, window/level, opacity or palette data changes. Model inputs, scores
+and saved CT/mask/error arrays are unchanged.
+
+Validation covered previous overlay/cache/scene checks, three orientations,
+nonuniform spacing, reversed axes, wheel scrolling, right-drag zoom, middle
+pan, navigation reset, linked comparison, PNG export and 150%/200% DPI input
+coordinates. Sampled viewport colors matched the reference within 2/255 RGB
+levels (8-bit painting/compositing rounding). Local synthetic per-panel drawing
+benchmarks: 650x850 pixels, 81.5 ms -> 11.9 ms; 1300x1700, 295.6 ms -> 20.4 ms.
+The new measurements include Qt painting into an image. These are not FPS
+measurements on the user's Ubuntu hardware.

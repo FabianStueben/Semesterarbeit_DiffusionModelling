@@ -63,6 +63,9 @@ def run_summary(report,baseline=False):
     prefix=f'Autoencoder baseline · no diffusion steps · parent run t={level}' if baseline else f'Noise timestep: {level}'
     if run_type(report)=='effusion_inpainting':
         prefix=('Autoencoder baseline · no diffusion steps · parent inpainting run' if baseline else 'Effusion inpainting · full t999→0 · outside-edit pixels copied')
+        if report.get('composition_version')==2:
+            prefix=('Autoencoder baseline · no diffusion steps · parent combined run' if baseline else f'Full CT t{level}→0 + effusion t999→0 · surround from full reconstruction')
+            if report.get('inpainting_status')=='skipped_empty_effusion_full_reconstruction_complete':prefix+=' · empty mask: full reconstruction only'
         if report.get('display_output')=='raw_model' and not baseline:prefix='Effusion inpainting · raw model output (uncomposited)'
         if report.get('inpainting_status')=='skipped_empty_effusion':prefix+=' · empty mask: no diffusion samples'
     return f'{prefix} · Seeds: {seeds} · Model: {model_label(report)}'

@@ -1,5 +1,6 @@
 """Optional VTK volume/surface view. VTK is loaded only when Build 3D is clicked."""
 import math
+from display_updates import affects, stops_key
 import numpy as np
 from PySide6 import QtCore, QtWidgets
 from error_maps import ErrorControls, CMAPS, brighten
@@ -51,6 +52,12 @@ def to_vtk_image(array, spacing, origin):
 class VolumeView(QtWidgets.QWidget):
     def __init__(self, parent=None, error_state=None, anatomy_state=None):
         super().__init__(parent)
+        self._pending_updates=set()
+        self._render_dirty=False;self._flushing=False
+        self._error_style_key=None
+        self._render_timer=QtCore.QTimer(self)
+        self._render_timer.setSingleShot(True);self._render_timer.setInterval(16)
+        self._render_timer.timeout.connect(self.flush_updates)
         self.error_state = error_state
         self.anatomy_state = anatomy_state
         self.anatomy_actors, self.anatomy_mappers = {}, {}
@@ -256,6 +263,7 @@ class VolumeView(QtWidgets.QWidget):
         self.mark_stale()
 
     def invalidate_scene(self):
+        self._pending_updates.clear();self._error_style_key=None
         self.built_settings = None
         if self.renderer is not None:
             self.renderer.RemoveAllViewProps()
@@ -408,6 +416,7 @@ class VolumeView(QtWidgets.QWidget):
             self.renderer.AddActor(self.plane_outline)
             self.build_anatomy()
             self.update_appearance()
+            self.update_error_appearance()
             self.update_clip()
             self.reset_camera('iso')
             self.built_settings=dict(backend=self.backend.currentIndex(),crop=self.crop.isChecked(),inside_only=self.inside_only.isChecked())
@@ -424,7 +433,10 @@ class VolumeView(QtWidgets.QWidget):
         finally:
             QtWidgets.QApplication.restoreOverrideCursor()
 
-    def update_appearance(self, *_):
+    def update_appearance(self,*_):
+        self.request_updates('ct')
+
+    def _update_appearance(self):
         if self.volume is None:
             return
         vtk = self.vtk
@@ -455,7 +467,8 @@ class VolumeView(QtWidgets.QWidget):
         prop.SetColor(0,colors)
         prop.SetScalarOpacity(0,opacity)
         prop.SetComponentWeight(0,1 if self.show_ct.isChecked() else 0)
-        self.update_error_appearance()
+        active=self.error_state is not None and self.error_state.array is not None and self.error_state.visible3d
+        self.volume.SetVisibility(self.show_ct.isChecked() or active)
         if self.cut_slice is not None:
             self.cut_slice.SetVisibility(self.clip_enabled.isChecked() and self.show_cut_slice.isChecked()
                                          and self.show_ct.isChecked())
@@ -464,11 +477,10 @@ class VolumeView(QtWidgets.QWidget):
             self.surface.GetProperty().SetOpacity(self.surface_opacity.value()/100)
         self.render()
 
-    def anatomy_changed(self, reason):
-        if self.grid is None or self.volume is None: return
-        if reason == 'data': self.build_anatomy()
-        self.update_anatomy_style()
-        self.update_clip()
+    def anatomy_changed(self,reason):
+        if self.grid is None or self.volume is None or not affects(reason,'3d'):return
+        if reason=='data':self.request_updates('anatomy_data','clip')
+        else:self.request_updates('anatomy')
 
     def build_anatomy(self):
         if self.renderer is None or self.grid is None: return
@@ -495,9 +507,12 @@ class VolumeView(QtWidgets.QWidget):
             actor.GetProperty().SetInterpolationToPhong()
             self.renderer.AddActor(actor)
             self.anatomy_actors[key], self.anatomy_mappers[key] = actor, mapper
-        self.update_anatomy_style()
+        self._update_anatomy_style()
 
     def update_anatomy_style(self):
+        self.request_updates('anatomy')
+
+    def _update_anatomy_style(self):
         if self.anatomy_state is None: return
         state = self.anatomy_state
         for key, actor in self.anatomy_actors.items():
@@ -529,15 +544,27 @@ class VolumeView(QtWidgets.QWidget):
         if self.error_colors is not None:self.error_colors.SetInputData(self.error_grid)
 
     def error_changed(self,kind):
-        if self.volume is None:return
-        if kind in ('data','roi'):self.refresh_components()
-        self.update_error_appearance()
-        self.update_clip()
+        if self.volume is None or not affects(kind,'3d'):return
+        if kind in ('data','roi'):self.request_updates('components','error')
+        else:self.request_updates('error')
 
     def update_error_appearance(self):
+        self.request_updates('error')
+
+    def _update_error_appearance(self):
         if self.volume is None:return
         state=self.error_state
         active=state is not None and state.array is not None and state.visible3d
+        style=(active,state is not None and state.array is not None,
+               state.low,state.high,state.gamma,state.cmap,state.reverse,stops_key(state.custom_stops),
+               state.brightness3d,state.opacity3d,state.low_alpha,state.metadata.get('map_label','Reconstruction error')) if state is not None else (False,)
+        if self._error_style_key==style:
+            self.volume.SetVisibility(self.show_ct.isChecked() or active)
+            if self.error_cut is not None:
+                self.error_cut.SetVisibility(active and self.clip_enabled.isChecked() and self.show_cut_slice.isChecked())
+            self.render()
+            return
+        self._error_style_key=style
         vtk=self.vtk
         colors=vtk.vtkColorTransferFunction()
         opacity=vtk.vtkPiecewiseFunction()
@@ -547,11 +574,12 @@ class VolumeView(QtWidgets.QWidget):
         brightness=state.brightness3d if state is not None else 1.
         opacity.AddPoint(0,0)
         opacity.AddPoint(low,0)
-        for i in range(129):
+        gamma=state.gamma if state is not None else 1.
+        powers=np.asarray([(i/128)**gamma for i in range(129)])
+        sampled=brighten(np.asarray(cmap(powers))[:,:3],brightness)
+        for i,(power,rgb) in enumerate(zip(powers,sampled)):
             t=i/128
             value=low+t*span
-            power=t**(state.gamma if state is not None else 1)
-            rgb=brighten(cmap(power)[:3],brightness)
             colors.AddRGBPoint(value,*rgb)
             low_alpha=state.low_alpha if state is not None else .15
             if i>0:opacity.AddPoint(value,((.025/.15)*low_alpha*(1-power)+.35*power)*(state.opacity3d if active else 0))
@@ -562,10 +590,9 @@ class VolumeView(QtWidgets.QWidget):
         self.volume.SetVisibility(self.show_ct.isChecked() or active)
         if self.error_lut is not None:
             self.error_lut.SetTableRange(low,high)
-            for i in range(256):
-                t=i/255
-                power=t**(state.gamma if state is not None else 1)
-                rgb=brighten(cmap(power)[:3],brightness)
+            powers=np.asarray([(i/255)**gamma for i in range(256)])
+            sampled=brighten(np.asarray(cmap(powers))[:,:3],brightness)
+            for i,(power,rgb) in enumerate(zip(powers,sampled)):
                 alpha=(state.opacity3d*(state.low_alpha+(1-state.low_alpha)*power) if active and i>0 else 0)
                 self.error_lut.SetTableValue(i,*rgb,alpha)
             self.error_lut.SetAboveRangeColor(*brighten(cmap(1.)[:3],brightness),state.opacity3d if active else 0)
@@ -584,7 +611,10 @@ class VolumeView(QtWidgets.QWidget):
         self.clip_enabled.setChecked(False)
         self.update_clip()
 
-    def update_clip(self, *_):
+    def update_clip(self,*_):
+        self.request_updates('clip')
+
+    def _update_clip(self):
         if self.volume_mapper is None:
             return
         # The display grid is axis aligned LPS. Use the volume mapper's native
@@ -694,11 +724,50 @@ class VolumeView(QtWidgets.QWidget):
         self.renderer.ResetCameraClippingRange()
         self.render()
 
+    def request_updates(self,*kinds):
+        if self.volume is None:return
+        self._pending_updates.update(kinds)
+        self.render()
+
     def render(self):
+        self._render_dirty=True
+        if not self._flushing and self.isVisible() and not self._render_timer.isActive():
+            self._render_timer.start()
+
+    def flush_updates(self,render=True):
+        # Scene restoration/saving can explicitly flush model properties without
+        # painting a hidden OpenGL widget. Normal timer work is visible-only.
+        if render and not self.isVisible():return
+        pending=self._pending_updates;self._pending_updates=set()
+        self._flushing=True
+        try:
+            if self.volume is not None:
+                if 'components' in pending:self.refresh_components()
+                if 'anatomy_data' in pending:self.build_anatomy()
+                elif 'anatomy' in pending:self._update_anatomy_style()
+                if 'ct' in pending:self._update_appearance()
+                if 'error' in pending:self._update_error_appearance()
+                if 'clip' in pending:self._update_clip()
+        finally:self._flushing=False
+        if render and self._render_dirty:
+            self._render_dirty=False
+            self._render_now()
+        if self._pending_updates:self.render()
+
+    def _render_now(self):
         if self.widget is not None and self.isVisible():
             self.widget.GetRenderWindow().Render()
 
+    def showEvent(self,event):
+        super().showEvent(event)
+        if self._render_dirty or self._pending_updates:self.render()
+
+    def hideEvent(self,event):
+        self._render_timer.stop()
+        super().hideEvent(event)
+
     def shutdown(self):
+        self._render_timer.stop();self._pending_updates.clear();self._render_dirty=False
         if self.marker is not None:
             self.marker.SetEnabled(0)
         if self.widget is not None:

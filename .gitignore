@@ -10,6 +10,8 @@
 /Semi_Healthy_Prepared/
 /Pathological_Prepared/
 /Pathological/
+/Healthy_Model_Evaluation/
+
 # Python virtual environments
 .venv/
 venv/

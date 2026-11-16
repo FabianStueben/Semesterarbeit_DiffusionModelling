@@ -266,14 +266,14 @@ class AnomalyPreview(QtWidgets.QWidget):
     def begin(self,images,options):
         self.stop();self.generation+=1;generation=self.generation;self.active=True
         editing=options.get('run_type')=='effusion_inpainting'
-        self.heading.setText('Inpainting the effusion region' if editing else 'Reconstructing healthy anatomy')
-        self.level=int(options['noise_level']);self.seeds=list(options['seeds']);self.current_seed=0
+        self.heading.setText('Reconstructing CT and replacing effusion' if editing else 'Reconstructing healthy anatomy')
+        self.level=int(options['noise_level']);self.full_level=self.level;self.editing=editing;self.seeds=list(options['seeds']);self.current_seed=0
         self.phase='inputs';self.done_seeds=set();self.started=self.last_tick=time.monotonic()
         self.pending_progress=None;self.last_presented=self.last_frame=0.
         self.target_fraction=self.display_fraction=0.;self.confirmed_done=self.confirmed_total=0
         self.canvas.mesh=None;self.canvas.message='Building your heart preview…';self.canvas.angle=.4;self.canvas.sweep=0.
         self.hide_button.setChecked(False)
-        for key,value in dict(level=self.level,seeds=', '.join(map(str,self.seeds[:3]))+(' …' if len(self.seeds)>3 else ''),masks=str(len(profile(options.get('model_id','heart'))['structures'])),model=profile(options.get('model_id','heart'))['name']).items():self.summary[key].setText(str(value))
+        for key,value in dict(level=self.level,seeds=', '.join(map(str,self.seeds[:3]))+(' …' if len(self.seeds)>3 else ''),masks=str(len(profile(options.get('model_id','heart'))['structures'])),model=profile(options.get('model_id','heart'))['name']).items():self.summary[key].setText(f'{self.full_level} + 999' if key=='level' and editing else str(value))
         self.summary['seeds'].setToolTip(', '.join(map(str,self.seeds)))
         self.metrics['timestep'].setText(f'— / {self.level}');self.metrics['seed'].setText(f'— of {len(self.seeds)}')
         self.metrics['elapsed'].setText('00:00');self.progress.setRange(0,0)
@@ -330,6 +330,8 @@ class AnomalyPreview(QtWidgets.QWidget):
         if 'seed_index' in payload:
             self.current_seed=int(payload['seed_index'])
             self.set_text(self.metrics['seed'],f'{self.current_seed} of {len(self.seeds)}')
+        if payload.get('pass_name')=='effusion_replacement':self.level=999
+        elif payload.get('pass_name')=='full_reconstruction':self.level=self.full_level
         if 'timestep' in payload:self.set_text(self.metrics['timestep'],f'{int(payload["timestep"])} / {self.level}')
         total=int(payload.get('total',0));done=int(payload.get('done',0))
         if total>0:
