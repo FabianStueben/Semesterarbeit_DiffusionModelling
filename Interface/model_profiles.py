@@ -4,6 +4,7 @@ from pathlib import Path
 from mask_conditioning import STRUCTURES, PART_KEYS, same_grid, validate_heart_images
 
 PROFILES = {
+    'ldm_v1': dict(name='No masks', experiment='combined_ldm_v1', structures=()),
     'heart_v1': dict(name='v1', experiment='combined_mask_conditioned_v1', structures=STRUCTURES),
     'heart': dict(name='v2', experiment='combined_mask_conditioned_2020_2021_v2', structures=STRUCTURES),
     'heart_effusion': dict(name='Heart + effusion masks', experiment='combined_mask_effusion_2014_2019_v1',
@@ -13,7 +14,7 @@ DEFAULT_MODEL = 'heart_effusion'
 
 def profile(model_id):
     try:return PROFILES[model_id]
-    except KeyError:raise ValueError('Select a supported model: heart_v1, heart or heart_effusion.')
+    except KeyError:raise ValueError('Select a supported model: ldm_v1, heart_v1, heart or heart_effusion.')
 
 def required_keys(model_id):
     count=len(profile(model_id)['structures'])

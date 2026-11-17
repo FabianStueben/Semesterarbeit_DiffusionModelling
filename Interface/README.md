@@ -782,3 +782,26 @@ levels (8-bit painting/compositing rounding). Local synthetic per-panel drawing
 benchmarks: 650x850 pixels, 81.5 ms -> 11.9 ms; 1300x1700, 295.6 ms -> 20.4 ms.
 The new measurements include Qt painting into an image. These are not FPS
 measurements on the user's Ubuntu hardware.
+
+
+## Restored unconditioned combined_ldm_v1 model
+
+Standard reconstruction now also offers **No masks · combined_ldm_v1**. Its
+default diffusion checkpoint is `data/diffusion_training/combined_ldm_v1/best.pt`.
+This is a separate choice from the seven-mask v1 and v2 models; their existing
+paths and saved settings are preserved. Inpainting still uses the effusion model.
+
+No heart-part or effusion masks are sent to this model, even if they are loaded
+for visualization. The UNet receives the four latent channels only. The normal
+prepared CT and pericardium scoring workflow stays the same: pericardium is used
+to restrict error maps, not as a model input.
+
+The model must use its matching frozen AE, `latent_manifest.json` and
+`latent_scaling.json`. Defaults read `latent_dir` from the training folder's
+`run_config.json` when available; otherwise they start at
+`data/diffusion_inputs/combined_ldm_v1` (including a `latents` subfolder when
+needed). The AE path is resolved from that export. Advanced settings allow
+selecting a relocated export and AE. Checkpoint input channels, AE checksum,
+latent export signature and training scale remain validated before inference;
+a conditioned checkpoint cannot silently run as the unconditioned model.
+Saved runs display **No masks · combined_ldm_v1** in the Model column.

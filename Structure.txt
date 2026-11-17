@@ -1,0 +1,10 @@
+Structure:
+
+Abstract
+1. Introduction (Research Question IDEA: Can a 3D post mortem cardiac latent diffusion model detect anomalies reliable? and/or also reconstruct a healthy heart without errors?. What is a 3D Diffusion Model. 3D Latent diffusion model with autoencoder. What is it good for --> anomaly detection. Postmortem CT)
+2. Method (What cases did I pick, why did I pick these ("healthy" cases with natural aging symptoms accepted based on cardiac report). What Is my workflow based on (MONAI, Totalseg, own adoption).Prepare Scans with preprocessing (What values and why, like size, voxel spacing, HU range, outside pericardium mask -1000HU). Check visually if the pericaridum mask sits correct and if there are artifacts in the scan, later also extracted heart masks. How did I set up and train the Autoencoder. How did I set up and train the Diffusion Model. How did I adapt the models between versions (added more cases, added more masks.))
+3. Results (HU histogram of all scans to see if there are any outliers. Noise timestep 250 test with MAE and RMSE of all models to compare which model performed best for healthy to reconstructed healthy. Different timestep test to see how the highlighted error increases in healthy to healthy reconstruction. Testing 3 different pathologies (strong calcification, fat hypertrophie and hemopericardium) visually with different timesteps and models to see the difference and what it can detect. ((Anomaly Score IDEA: okay so we could say like with timestep 750 from healthy to healthy reconstructed the mean anomaly score is around 2-5 and if we look at a pathological case the error could be 12 with timestep 750 so it could potentially mean something?))
+4. Discussion (What do the results tell us. Is it valuable in any case. Proof of concept does it work potentially. What are limitations. How could the model be improved.)
+6. Conclusion (Short summary, main takeaway and broader impact of work.)
+
+

@@ -148,7 +148,7 @@ class AnomalyDialog(QtWidgets.QDialog):
         self.remember_fields();self.current_model=self.model_choice.currentData()
         values=defaults(self.project,self.current_model)
         for key in values:
-            # Retain previous v2 selections while isolating all three models.
+            # Retain previous v2 selections while keeping each model’s paths separate.
             old_key='anomaly_mask_conditioned/combined_mask_conditioned_2020_2021_v2/'+key
             fallback=self.settings.value(old_key,values[key]) if self.current_model=='heart' else values[key]
             value=self.model_fields.get(self.current_model,{}).get(key,self.settings.value(self.setting_key(key),fallback))
