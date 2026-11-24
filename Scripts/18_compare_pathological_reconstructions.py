@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Matched qualitative pathology comparison: AE, baseline LDM, mask v1 and v2.
 
-Three prepared cases. Noise timesteps 150, 300, 500, 700. Three matched seeds.
+Three prepared cases. Noise timesteps 150, 300, 500, 700, 900. Three matched seeds.
 No training, inpainting, lesion erasing, threshold fitting or diagnostic claims.
 Keep the supplied _pathology_visual_backend folder beside this script.
 Only your trusted training .pt checkpoints are loaded with weights_only=False.
@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import numpy as np
 
 PROJECT = Path('/home/fabianst/Documents/Semesterarbeit_DiffusionModelling')
-TIMESTEPS = [150, 300, 500, 700]
+TIMESTEPS = [150, 300, 500, 700, 900]
 SEEDS = [42, 123, 456]
 MODELS = {'baseline': 'combined_ldm_v1', 'heart_v1': 'combined_mask_conditioned_v1',
           'heart': 'combined_mask_conditioned_2020_2021_v2'}
@@ -36,6 +36,9 @@ CASES = {
 }
 BACKEND = Path(__file__).resolve().parent / '_pathology_visual_backend'
 STOP = False
+# Exact original release. This update preserves its neural inference functions.
+# Only this known predecessor or this exact script can extend an existing run.
+COMPATIBLE_PREDECESSOR_SHA256 = {'4ee9be2f33a0f32b948b811cc25b091f4a4ce0fb03879b6aea5b2331a4eb8669'}
 
 
 def sha(path):
@@ -90,6 +93,8 @@ def arguments(argv=None):
     p.add_argument('--save-seeds', choices=('all', '42', 'none'), default='all', help='NIfTI seed reconstructions to retain. All three seeds are always evaluated.')
     p.add_argument('--check-inputs', action='store_true', help='CPU provenance/grid checks, no network inference or output files.')
     p.add_argument('--resume', action='store_true')
+    p.add_argument('--extend-timesteps', type=int, nargs='+', metavar='T',
+                   help='With --resume, add these timesteps to a compatible existing run and reuse its completed results.')
     p.add_argument('--render-only', action='store_true', help='Regenerate views using saved NIfTI only. Does not load any model or change measurements.')
     p.add_argument('--slice-zyx', action='append', default=[], metavar='PATIENT:Z,Y,X', help='Optional display slice indices. Repeat for each case. Default: pericardium centroid.')
     p.add_argument('--contact-slices', type=int, default=5, help='Number of native-Z slices per through-volume contact sheet. 0 disables contact sheets.')
@@ -97,6 +102,10 @@ def arguments(argv=None):
     a = p.parse_args(argv)
     if len(set(a.patients)) != len(a.patients) or len(set(a.timesteps)) != len(a.timesteps) or any(not 1 <= t <= 999 for t in a.timesteps):
         p.error('Patients/timesteps must be unique and timesteps in 1-999.')
+    if a.extend_timesteps is not None:
+        if (not a.resume or a.render_only or len(set(a.extend_timesteps)) != len(a.extend_timesteps)
+                or any(not 1 <= t <= 999 for t in a.extend_timesteps)):
+            p.error('--extend-timesteps requires --resume, unique values in 1-999 and no --render-only.')
     if not 0 <= a.contact_slices <= 20 or not math.isfinite(a.error_max) or a.error_max <= 0:
         p.error('Require contact-slices 0-20 and a finite positive error display maximum.')
     a.project_dir = a.project_dir.expanduser().resolve()
@@ -289,6 +298,32 @@ def complete(output, patient, model, t=0):
         if not path.is_file() or sha(path) != expected:
             raise ValueError(f'Damaged completed result: {path}')
     return r
+
+
+def verify_extension(previous, current):
+    """Allow only added timesteps and the known non-neural script update."""
+    if previous.get('neural_script_sha256') not in COMPATIBLE_PREDECESSOR_SHA256 | {sha(__file__)}:
+        raise ValueError('Cannot extend an unknown script version. Keep the original run and use a new output folder.')
+    ignored = {'signature', 'timesteps', 'neural_script_sha256'}
+    old = {k: v for k, v in previous.items() if k not in ignored}
+    new = {k: v for k, v in current.items() if k not in ignored}
+    if digest(old) != digest(new):
+        raise ValueError('Extension requires identical patients, input files, checkpoints, backend, inference settings and threshold.')
+    if not set(previous['timesteps']).issubset(current['timesteps']):
+        raise ValueError('Extension must retain every original timestep.')
+
+
+def archive_before_extension(output, previous):
+    """Keep the previous protocol, status, table and manual notes without overwriting them."""
+    history = output / 'extension_history' / previous['signature']
+    history.mkdir(parents=True, exist_ok=True)
+    for name in ('protocol.json', 'run_report.json', 'descriptive_metrics.csv', 'visual_review_template.csv', 'render_settings.json'):
+        source, target = output / name, history / name
+        if source.is_file() and not target.exists():
+            target.write_bytes(source.read_bytes())
+    write_json(history / 'extension.json', dict(previous_signature=previous['signature'],
+               previous_timesteps=previous['timesteps'], previous_script_sha256=previous['neural_script_sha256'],
+               compatible_script_sha256=sha(__file__), neural_inference_changed=False))
 
 
 def write_volume(array, reference, path):
@@ -504,7 +539,7 @@ def render(a, protocol):
         # Same physical index plane, crop and intensity scale in each panel.
         def grid(axis, indices, ts, mode, name):
             is_recon = mode in ('mean', 'seed42')
-            columns = ['original', 'autoencoder', *MODELS] if is_recon else ['autoencoder', *MODELS]
+            columns = ['autoencoder', *MODELS] if mode == 'error' else ['original', 'autoencoder', *MODELS]
             fig, axes = plt.subplots(len(ts), len(columns), figsize=(2.35 * len(columns), 2.5 * len(ts)), squeeze=False, constrained_layout=True)
             for row, (t, index) in enumerate(zip(ts, indices)):
                 for col, model in enumerate(columns):
@@ -516,7 +551,7 @@ def render(a, protocol):
                         entry = data[model, 0 if model == 'autoencoder' else t]
                         field = ('mean' if model == 'autoencoder' else mode) if is_recon else 'error'
                         image = plane(entry[field], axis, index)
-                    if is_recon:
+                    if is_recon or model == 'original':
                         ax.imshow(image, cmap='gray', vmin=0, vmax=1, origin='lower')
                     elif mode == 'error':
                         im = ax.imshow(image, cmap='magma', vmin=0, vmax=a.error_max, origin='lower')
@@ -526,7 +561,7 @@ def render(a, protocol):
                     label = 'Original' if model == 'original' else LABELS[model]
                     ax.set_title(f'{label}\nt{t}, {"ZYX"[axis]} index {index}', fontsize=8)
                     ax.axis('off')
-                    if mode == 'overlay':
+                    if mode == 'overlay' and model != 'original':
                         review.append(dict(patient=patient, finding=CASES[patient]['finding'], model=model,
                                            timestep=0 if model == 'autoencoder' else t,
                                            plane='native_' + 'ZYX'[axis], slice_index=int(index),
@@ -551,10 +586,21 @@ def render(a, protocol):
                     grid(0, indices, [t] * len(indices), kind, f'{patient}_t{t:04d}_native_Z_contacts_{kind}')
         del data
     write_csv(a.output_dir / 'descriptive_metrics.csv', all_rows)
-    # Preserve notes from an earlier manual review when rerendering.
-    if not (a.output_dir / 'visual_review_template.csv').exists():
-        unique_review = {tuple(r[k] for k in ('patient', 'model', 'timestep', 'plane', 'slice_index')): r for r in review}
-        write_csv(a.output_dir / 'visual_review_template.csv', list(unique_review.values()))
+    # Preserve existing manual notes while adding rows for newly rendered slices/timesteps.
+    review_path = a.output_dir / 'visual_review_template.csv'
+    fields = ('patient', 'model', 'timestep', 'plane', 'slice_index')
+    def review_key(row):
+        return tuple(str(row.get(k, '')) for k in fields)
+    unique_review = {review_key(r): r for r in review}
+    if review_path.exists():
+        with review_path.open(newline='', encoding='utf-8') as handle:
+            previous_rows = list(csv.DictReader(handle))
+        previous_keys = {review_key(r) for r in previous_rows}
+        added = [r for k, r in unique_review.items() if k not in previous_keys]
+        if added:
+            write_csv(review_path, previous_rows + added)
+    else:
+        write_csv(review_path, list(unique_review.values()))
     write_json(a.output_dir / 'render_settings.json', dict(views_zyx=a.views, contact_slices=a.contact_slices,
                ct_display=[0, 1], error_display=[0, a.error_max], threshold=cutoff,
                display_cropping='Same original pericardium bounding box plus 5 voxels for every panel',
@@ -607,16 +653,27 @@ def main(argv=None):
             render(a, protocol)
         print('Views regenerated without loading models or running inference:', a.output_dir, flush=True)
         return 0
+    existing = None
+    if a.extend_timesteps is not None:
+        existing = signed_json(a.output_dir / 'protocol.json')
+        a.timesteps = sorted(set(existing['timesteps']) | set(a.extend_timesteps))
     protocol, ae_saved = preflight(a)
     signature = digest(protocol)
+    extension = False
+    if existing is not None:
+        verify_extension(existing, protocol)
+        extension = existing['signature'] != signature
+        new_steps = sorted(set(a.timesteps) - set(existing['timesteps']))
+        print('Extending existing timesteps with:', new_steps or 'none, checking/resuming existing points', flush=True)
+        print('Completed AE and diffusion results will be verified and reused.', flush=True)
     calls = len(a.patients) * len(MODELS) * len(SEEDS) * sum(t + 1 for t in a.timesteps)
-    print(f'Matched three LDMs plus AE. Planned denoising model calls: {calls}.', flush=True)
+    print(f'Matched three LDMs plus AE. Full design denoising model calls: {calls}. Completed points are skipped.', flush=True)
     if a.check_inputs:
         print('Input checks passed. No neural inference or outputs written.', flush=True)
         return 0
     if a.output_dir.exists() and any(a.output_dir.iterdir()):
         p = a.output_dir / 'protocol.json'
-        if not a.resume or not p.is_file() or read_json(p).get('signature') != signature:
+        if not a.resume or not p.is_file() or (read_json(p).get('signature') != signature and not extension):
             raise ValueError('Existing output requires --resume with identical inputs/settings or a NEW --output-dir.')
     a.output_dir.mkdir(parents=True, exist_ok=True)
     import fcntl
@@ -636,8 +693,21 @@ def main(argv=None):
     status = dict(status='running', protocol_signature=signature, patients=a.patients, timesteps=a.timesteps,
                   models=['autoencoder', *MODELS], frozen_models=True, source_images_modified=False)
     started = time.monotonic()
+    started_run = False
     try:
+        if existing is not None and signed_json(a.output_dir / 'protocol.json')['signature'] != existing['signature']:
+            raise ValueError('Output protocol changed during checks. Retry when no other process is using the folder.')
+        if extension:
+            # Verify completed volumes before changing any metadata.
+            for patient in existing['patients']:
+                verify_input_copies(a.output_dir / 'cases' / patient)
+                complete(a.output_dir, patient, 'autoencoder')
+                for model in MODELS:
+                    for t in existing['timesteps']:
+                        complete(a.output_dir, patient, model, t)
+            archive_before_extension(a.output_dir, existing)
         write_json(a.output_dir / 'protocol.json', dict(signature=signature, **protocol))
+        started_run = True
         write_json(a.output_dir / 'run_report.json', status)
         evaluate(a, protocol, ae_saved)
         render(a, protocol)
@@ -650,7 +720,8 @@ def main(argv=None):
         raise
     finally:
         status['this_session_seconds'] = time.monotonic() - started
-        write_json(a.output_dir / 'run_report.json', status)
+        if started_run:
+            write_json(a.output_dir / 'run_report.json', status)
         for s, handler in handlers.items():
             signal.signal(s, handler)
         lock.close()
