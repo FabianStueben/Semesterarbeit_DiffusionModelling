@@ -1,3 +1,4 @@
+# Retained semester thesis implementation. Original file: mask_conditioning_common.py
 """Shared I/O for scripts 7d and 8b. Keep all three files in Scripts/."""
 import hashlib
 import itertools

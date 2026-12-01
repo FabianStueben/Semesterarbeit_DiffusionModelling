@@ -12,6 +12,7 @@
 /Pathological/
 /Healthy_Model_Evaluation/
 /Material_For_Paper/
+/Scripts_Old/
 *.docx
 
 # Python virtual environments

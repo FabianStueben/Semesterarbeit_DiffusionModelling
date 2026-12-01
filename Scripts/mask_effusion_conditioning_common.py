@@ -1,3 +1,4 @@
+# Retained semester thesis implementation. Original file: mask_effusion_conditioning_common.py
 """Separate eight-mask I/O for 7f and 8c; leaves the seven-mask pipeline untouched."""
 import hashlib
 import itertools
