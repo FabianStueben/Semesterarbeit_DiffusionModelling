@@ -11,6 +11,8 @@
 /Pathological_Prepared/
 /Pathological/
 /Healthy_Model_Evaluation/
+/Material_For_Paper/
+*.docx
 
 # Python virtual environments
 .venv/
@@ -30,3 +32,4 @@ __pycache__/
 # Temporary files
 *.tmp
 *~
+*.docx#
